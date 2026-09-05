@@ -6,7 +6,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from .errors import AuthenticationError, OverleafError
+from .errors import AuthenticationError, EditError, OverleafError
 
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{24}$")
 _LINE_ERROR_RE = re.compile(r"^l\.(\d+)", re.MULTILINE)
@@ -166,3 +166,18 @@ def root_folder_from_join(payload: Any) -> dict[str, Any]:
     if not isinstance(root, dict) or "_id" not in root:
         raise OverleafError("joinProject response did not include a root folder id.")
     return root
+
+
+def replace_exactly(content: str, old: str, new: str, replace_all: bool = False) -> tuple[str, int]:
+    """Replace `old` with `new`. Fail if missing, or if it appears more than once."""
+    if not old:
+        raise EditError("old text must not be empty.")
+    count = content.count(old)
+    if count == 0:
+        snippet = old if len(old) <= 80 else old[:77] + "..."
+        raise EditError(f"old text not found: {snippet!r}")
+    if count > 1 and not replace_all:
+        raise EditError(
+            f"old text found {count} times; pass replace_all=True or use a more specific snippet."
+        )
+    return content.replace(old, new), count

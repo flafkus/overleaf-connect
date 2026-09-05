@@ -20,7 +20,8 @@ mcp = MCPServer(
     instructions=(
         "Free-tier Overleaf tools that use a browser session cookie "
         "(OVERLEAF_SESSION), not Git. Call status first if anything fails. "
-        "compile_project writes a local PDF and returns its path plus parsed errors."
+        "compile_project writes a cache PDF; use download_pdf to copy it to a path. "
+        "Prefer edit_file for small replacements. trash_project moves a project to trash."
     ),
 )
 
@@ -130,6 +131,66 @@ def write_file(
     """
     try:
         data = _get_client().write_file(project, path, content, force=force)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def edit_file(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+    path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
+    old: Annotated[str, Field(description="Exact text to find (must match once unless replace_all)")],
+    new: Annotated[str, Field(description="Replacement text")],
+    replace_all: Annotated[
+        bool,
+        Field(description="Replace every occurrence if old appears more than once"),
+    ] = False,
+    force: Annotated[
+        bool,
+        Field(description="Overwrite even if the file changed since the last read"),
+    ] = False,
+) -> dict[str, Any]:
+    """Replace an exact substring in a project file and upload the result.
+
+    Fails if old is missing, or if it appears more than once and replace_all is false.
+    Prefer this over write_file for a paragraph or sentence change.
+    """
+    try:
+        data = _get_client().edit_file(
+            project, path, old, new, replace_all=replace_all, force=force
+        )
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def trash_project(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+) -> dict[str, Any]:
+    """Move an Overleaf project to trash. Recoverable from the Overleaf dashboard."""
+    try:
+        data = _get_client().trash_project(project)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def download_pdf(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+    dest: Annotated[
+        str,
+        Field(description="Local file path ending in .pdf, or a directory to write output.pdf"),
+    ],
+) -> dict[str, Any]:
+    """Compile the project and copy the PDF to dest.
+
+    If dest ends with .pdf it is the file path; otherwise dest is treated as a directory.
+    """
+    try:
+        data = _get_client().download_pdf(project, dest)
         return {"ok": True, **data}
     except Exception as exc:
         return _fail(exc)

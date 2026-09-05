@@ -49,7 +49,10 @@ uv run python -m overleaf_connect list
 | `list_files` | paths in a project |
 | `read_file` | text contents |
 | `write_file` | whole-file create/replace |
-| `compile_project` | Overleaf compile → local `output.pdf` + parsed errors |
+| `edit_file` | exact old/new replace in a file |
+| `compile_project` | Overleaf compile → cache `output.pdf` + parsed errors |
+| `download_pdf` | compile and copy the PDF to a path you choose |
+| `trash_project` | move a project to Overleaf trash |
 
 Writes replace the whole file. Do not edit a file while someone is typing in it in the browser.
 

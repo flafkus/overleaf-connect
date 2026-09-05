@@ -18,6 +18,10 @@ class WriteConflictError(OverleafError):
     """Remote file changed since the last read."""
 
 
+class EditError(OverleafError):
+    """Exact string replace failed (missing or ambiguous match)."""
+
+
 class RealtimeError(OverleafError):
     """Socket.IO project join failed."""
 

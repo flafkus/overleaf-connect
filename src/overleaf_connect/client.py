@@ -27,6 +27,7 @@ from .parse import (
     flatten_folder,
     looks_like_project_id,
     parse_latex_errors,
+    replace_exactly,
 )
 from .realtime import join_project_tree
 
@@ -224,7 +225,7 @@ class OverleafClient:
         with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
             return [name for name in archive.namelist() if not name.endswith("/")]
 
-    def read_file(self, project_id: str, path: str) -> dict[str, Any]:
+    def read_file(self, project_id: str, path: str, full: bool = False) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)
         path = path.lstrip("/")
         content: str | None = None
@@ -254,8 +255,8 @@ class OverleafClient:
         truncated = len(content) > MAX_READ_CHARS
         return {
             "path": path,
-            "content": content[:MAX_READ_CHARS],
-            "truncated": truncated,
+            "content": content if full else content[:MAX_READ_CHARS],
+            "truncated": truncated and not full,
             "chars": len(content),
         }
 
@@ -344,6 +345,63 @@ class OverleafClient:
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         self._read_hashes[(project_id, path)] = digest
         return {"path": path, "bytes": len(content.encode("utf-8")), "entity": payload}
+
+    def edit_file(
+        self,
+        project_id: str,
+        path: str,
+        old: str,
+        new: str,
+        replace_all: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Replace an exact substring and upload the whole file."""
+        project_id = self.resolve_project_id(project_id)
+        path = path.lstrip("/")
+        current = self.read_file(project_id, path, full=True)
+        updated, count = replace_exactly(current["content"], old, new, replace_all=replace_all)
+        written = self.write_file(project_id, path, updated, force=force)
+        return {
+            "path": path,
+            "replacements": count,
+            "bytes": written["bytes"],
+        }
+
+    def trash_project(self, project_id: str) -> dict[str, Any]:
+        """Move a project to Overleaf trash (recoverable from the dashboard)."""
+        project_id = self.resolve_project_id(project_id)
+        response = self._request(
+            "POST",
+            f"/project/{project_id}/trash",
+            headers=self._mutating_headers(),
+        )
+        if response.status_code not in (204, 200):
+            raise OverleafError(
+                f"Trash project failed: HTTP {response.status_code} {response.text[:200]}"
+            )
+        return {
+            "id": project_id,
+            "trashed": True,
+            "url": f"{self.base_url}/project/{project_id}",
+        }
+
+    def download_pdf(self, project_id: str, dest: str) -> dict[str, Any]:
+        """Compile and copy the PDF to dest (file path or directory)."""
+        compiled = self.compile(project_id)
+        if compiled.get("status") != "success" or not compiled.get("pdf_path"):
+            raise CompileError(
+                f"Project did not compile successfully (status={compiled.get('status')}). "
+                f"Errors: {compiled.get('errors')}"
+            )
+        dest_path = Path(dest).expanduser()
+        if dest_path.suffix.lower() == ".pdf":
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            dest_path.mkdir(parents=True, exist_ok=True)
+            dest_path = dest_path / "output.pdf"
+        dest_path.write_bytes(Path(compiled["pdf_path"]).read_bytes())
+        compiled["pdf_path"] = str(dest_path.resolve())
+        return compiled
 
     def compile(self, project_id: str) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)

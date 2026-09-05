@@ -1,8 +1,10 @@
+from overleaf_connect.errors import EditError
 from overleaf_connect.parse import (
     extract_csrf,
     extract_projects,
     flatten_folder,
     parse_latex_errors,
+    replace_exactly,
     root_folder_from_join,
 )
 
@@ -84,3 +86,33 @@ def test_flatten_and_root_folder() -> None:
     assert "main.tex" in paths
     assert "sections/intro.tex" in paths
     assert "fig.png" in paths
+
+
+def test_replace_exactly_once() -> None:
+    text, count = replace_exactly("hello world hello", "world", "there")
+    assert text == "hello there hello"
+    assert count == 1
+
+
+def test_replace_exactly_ambiguous() -> None:
+    try:
+        replace_exactly("hello hello", "hello", "hi")
+    except EditError as exc:
+        assert "2 times" in str(exc)
+    else:
+        raise AssertionError("expected EditError")
+
+
+def test_replace_exactly_all() -> None:
+    text, count = replace_exactly("hello hello", "hello", "hi", replace_all=True)
+    assert text == "hi hi"
+    assert count == 2
+
+
+def test_replace_exactly_missing() -> None:
+    try:
+        replace_exactly("hello", "goodbye", "x")
+    except EditError as exc:
+        assert "not found" in str(exc)
+    else:
+        raise AssertionError("expected EditError")
