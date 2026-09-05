@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 
 import requests
 
-from .auth import load_cookies
+from .auth import load_cookies, persist_session, session_status
 from .errors import (
     AuthenticationError,
     CompileError,
@@ -81,14 +81,17 @@ class OverleafClient:
     def _raise_if_logged_out(self, response: requests.Response) -> None:
         if response.status_code in (401, 403) or "/login" in response.url:
             raise AuthenticationError(
-                "Overleaf session is missing or expired. Copy a fresh "
-                "overleaf_session2 cookie into OVERLEAF_SESSION."
+                "Overleaf session is missing or expired. Delete the session "
+                "file if one exists, then paste a fresh overleaf_session2 "
+                "cookie into OVERLEAF_SESSION."
             )
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         kwargs.setdefault("timeout", self.timeout)
         response = self.session.request(method, self._url(path), **kwargs)
         self._raise_if_logged_out(response)
+        if response.ok or response.status_code == 204:
+            persist_session(self.session)
         return response
 
     def _mutating_headers(self) -> dict[str, str]:
@@ -122,6 +125,7 @@ class OverleafClient:
             "ok": True,
             "project_count": len(projects),
             "base_url": self.base_url,
+            **session_status(),
         }
 
     def list_projects(

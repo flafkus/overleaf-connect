@@ -12,3 +12,5 @@ wheels/
 # Secrets and local compile output
 .env
 .overleaf-cache/
+output/
+session.json

@@ -23,7 +23,9 @@ When you are asked for the cookie:
 OVERLEAF_SESSION=s%3A....
 ```
 
-Optional: also copy `GCLB` into `OVERLEAF_GCLB` if compiles or the file tree fail.
+After the first successful request, Overleaf rolls that cookie and the server saves it to `%LOCALAPPDATA%\\overleaf-connect\\session.json` (or `~/.overleaf-connect/session.json`). Later starts use the saved value, so you only paste again if you stop using it for about five days.
+
+To force a new paste: delete `session.json`, put a fresh value in `.env`, then restart Cursor.
 
 ## Cursor
 
@@ -51,4 +53,4 @@ uv run python -m overleaf_connect list
 
 Writes replace the whole file. Do not edit a file while someone is typing in it in the browser.
 
-The session cookie is equivalent to being logged in. Keep it in `.env` only.
+The session cookie is equivalent to being logged in. Keep `.env` and `session.json` off git.
