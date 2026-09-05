@@ -206,7 +206,7 @@ def compile_project(
     """
     try:
         data = _get_client().compile(project)
-        return {"ok": True, **data}
+        return {"ok": data.get("status") == "success", **data}
     except Exception as exc:
         return _fail(exc)
 

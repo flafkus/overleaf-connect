@@ -225,6 +225,13 @@ class OverleafClient:
         with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
             return [name for name in archive.namelist() if not name.endswith("/")]
 
+    def _zip_file_bytes(self, project_id: str, path: str) -> bytes:
+        with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
+            try:
+                return archive.read(path)
+            except KeyError as exc:
+                raise FileNotFoundError(f"{path!r} was not present in the project archive.") from exc
+
     def read_file(self, project_id: str, path: str, full: bool = False) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)
         path = path.lstrip("/")
@@ -304,7 +311,7 @@ class OverleafClient:
         previous = self._read_hashes.get((project_id, path))
         if previous and not force:
             try:
-                current = self.read_file(project_id, path)
+                current = self.read_file(project_id, path, full=True)
             except FileNotFoundError as exc:
                 raise WriteConflictError(
                     f"{path!r} was deleted on Overleaf since the last read. "
@@ -321,30 +328,62 @@ class OverleafClient:
 
         root, files = self._tree(project_id, refresh=True)
         existing = next((row for row in files if row["path"] == path and row["type"] != "folder"), None)
+        *dir_parts, filename = path.split("/")
+        folder_id = self._find_folder_id(root, dir_parts, project_id)
+        backup = self._zip_file_bytes(project_id, path) if existing and existing.get("id") else None
         if existing and existing.get("id"):
             self._delete_entity(project_id, existing["type"], str(existing["id"]))
 
-        *dir_parts, filename = path.split("/")
-        folder_id = self._find_folder_id(root, dir_parts, project_id)
+        try:
+            payload = self._upload_bytes(
+                project_id, folder_id, filename, content.encode("utf-8"), "text/plain"
+            )
+        except Exception as upload_exc:
+            if backup is None:
+                raise
+            try:
+                self._upload_bytes(
+                    project_id, folder_id, filename, backup, "application/octet-stream"
+                )
+            except Exception as restore_exc:
+                raise OverleafError(
+                    f"Upload of {path!r} failed and restoring the original also failed: "
+                    f"{restore_exc}"
+                ) from upload_exc
+            raise OverleafError(
+                f"Upload of {path!r} failed; the original file was restored."
+            ) from upload_exc
+
+        self.invalidate_tree(project_id)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        self._read_hashes[(project_id, path)] = digest
+        return {"path": path, "bytes": len(content.encode("utf-8")), "entity": payload}
+
+    def _upload_bytes(
+        self,
+        project_id: str,
+        folder_id: str,
+        filename: str,
+        content: bytes,
+        content_type: str,
+    ) -> dict[str, Any]:
         csrf = self.ensure_csrf()
         response = self._request(
             "POST",
             f"/Project/{project_id}/upload",
             params={"folder_id": folder_id, "_csrf": csrf},
             data={"name": filename},
-            files={"qqfile": (filename, content.encode("utf-8"), "text/plain")},
+            files={"qqfile": (filename, content, content_type)},
             headers=self._mutating_headers(),
         )
         if not response.ok:
-            raise OverleafError(f"Upload of {path!r} failed: HTTP {response.status_code} {response.text[:200]}")
+            raise OverleafError(
+                f"Upload of {filename!r} failed: HTTP {response.status_code} {response.text[:200]}"
+            )
         payload = response.json()
         if payload.get("success") is False:
-            raise OverleafError(f"Overleaf rejected upload of {path!r}: {payload}")
-
-        self.invalidate_tree(project_id)
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        self._read_hashes[(project_id, path)] = digest
-        return {"path": path, "bytes": len(content.encode("utf-8")), "entity": payload}
+            raise OverleafError(f"Overleaf rejected upload of {filename!r}: {payload}")
+        return payload
 
     def edit_file(
         self,
