@@ -156,6 +156,8 @@ def root_folder_from_join(payload: Any) -> dict[str, Any]:
         payload = payload[0]
     if not isinstance(payload, dict):
         raise OverleafError("Unexpected joinProject payload.")
+    if isinstance(payload.get("project"), dict):
+        payload = payload["project"]
     root = payload.get("rootFolder", payload)
     if isinstance(root, list):
         if not root:

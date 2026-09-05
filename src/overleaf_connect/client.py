@@ -351,7 +351,6 @@ class OverleafClient:
                 "check": "silent",
                 "draft": False,
                 "incrementalCompilesEnabled": True,
-                "rootDoc_id": "",
                 "stopOnFirstError": False,
             },
             headers=self._mutating_headers(),
@@ -363,12 +362,15 @@ class OverleafClient:
         pdf_file = next((item for item in output_files if item.get("type") == "pdf"), None)
         log_file = next((item for item in output_files if item.get("type") == "log"), None)
         status = data.get("status", "unknown")
+        output_params = {"clsiserverid": data.get("clsiServerId")}
+        if data.get("compileGroup"):
+            output_params["compileGroup"] = data["compileGroup"]
 
-        log_text = self._download_output_text(log_file) if log_file else ""
+        log_text = self._download_output_text(log_file, output_params) if log_file else ""
         errors = parse_latex_errors(log_text) if log_text else []
         pdf_path = None
         if status == "success" and pdf_file:
-            pdf_path = str(self._save_pdf(project_id, pdf_file))
+            pdf_path = str(self._save_pdf(project_id, pdf_file, output_params))
 
         return {
             "project_id": project_id,
@@ -384,16 +386,16 @@ class OverleafClient:
             return url
         return self._url(url)
 
-    def _download_output_text(self, item: dict[str, Any]) -> str:
+    def _download_output_text(self, item: dict[str, Any], params: dict[str, Any]) -> str:
         url = self._absolute_output_url(item)
-        response = self.session.get(url, timeout=self.timeout)
+        response = self.session.get(url, params=params, timeout=self.timeout)
         if not response.ok:
             return ""
         return response.text
 
-    def _save_pdf(self, project_id: str, item: dict[str, Any]) -> Path:
+    def _save_pdf(self, project_id: str, item: dict[str, Any], params: dict[str, Any]) -> Path:
         url = self._absolute_output_url(item)
-        response = self.session.get(url, timeout=self.timeout)
+        response = self.session.get(url, params=params, timeout=self.timeout)
         if not response.ok:
             raise CompileError(f"PDF download failed: HTTP {response.status_code}")
         dest = cache_dir(project_id) / "output.pdf"

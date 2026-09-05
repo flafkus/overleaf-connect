@@ -36,6 +36,27 @@ def test_parse_bang_errors() -> None:
     assert errors[0]["line"] == 10
 
 
+def test_root_folder_nested_under_project() -> None:
+    payload = {
+        "publicId": "P.abc",
+        "project": {
+            "_id": "proj1",
+            "rootFolder": [
+                {
+                    "_id": "root1",
+                    "name": "root",
+                    "docs": [{"_id": "d1", "name": "main.tex"}],
+                    "fileRefs": [],
+                    "folders": [],
+                }
+            ],
+        },
+    }
+    root = root_folder_from_join(payload)
+    assert root["_id"] == "root1"
+    assert flatten_folder(root)[0]["path"] == "main.tex"
+
+
 def test_flatten_and_root_folder() -> None:
     payload = {
         "rootFolder": [

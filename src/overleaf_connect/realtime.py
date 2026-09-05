@@ -15,6 +15,7 @@ from .parse import root_folder_from_join
 logger = logging.getLogger("overleaf_connect")
 
 _JOIN_TIMEOUT_S = 20.0
+_JOIN_EVENT = '5:::{{"name":"joinProject","args":[{{"project_id":"{project_id}"}}]}}'
 
 
 def _cookie_header(cookies: dict[str, str]) -> str:
@@ -40,15 +41,59 @@ def _decode_event(message: str) -> tuple[str, list[Any]] | None:
     return str(data["name"]), args
 
 
-def join_project_tree(session: requests.Session, base_url: str, project_id: str) -> dict[str, Any]:
-    """Join Overleaf's legacy Socket.IO channel and return the root folder.
+def split_xhr_payload(data: str) -> list[str]:
+    """Split a Socket.IO 0.9 xhr-polling payload into frames."""
+    if not data:
+        return []
+    marker = "\ufffd" if data[0] == "\ufffd" else "\u00fd" if data[0] == "\u00fd" else None
+    if marker is None:
+        return [data]
+    frames: list[str] = []
+    i = 1
+    while i < len(data):
+        length_chars: list[str] = []
+        while i < len(data) and data[i] != marker:
+            length_chars.append(data[i])
+            i += 1
+        if i >= len(data):
+            break
+        i += 1
+        try:
+            length = int("".join(length_chars))
+        except ValueError:
+            break
+        frames.append(data[i : i + length])
+        i += length
+        if i < len(data) and data[i] == marker:
+            i += 1
+    return frames
 
-    Overleaf still speaks Socket.IO 0.9 here. The handshake is HTTP; the
-    project tree arrives as `joinProjectResponse` (or as the ack to
-    `joinProject`). Folder ids from this tree are required for uploads.
-    """
-    base = base_url.rstrip("/")
-    parsed = urlparse(base)
+
+def _root_from_frames(frames: list[str]) -> dict[str, Any] | None:
+    for raw in frames:
+        event = _decode_event(raw)
+        if event is None:
+            if "rootFolder" in raw:
+                try:
+                    return root_folder_from_join(json.loads(raw.split(":", 3)[-1]))
+                except Exception:
+                    continue
+            continue
+        name, args = event
+        if name in {"joinProjectResponse", "joinProject"} and args:
+            try:
+                return root_folder_from_join(args[0] if len(args) == 1 else args)
+            except Exception:
+                continue
+        if "rootFolder" in raw:
+            try:
+                return root_folder_from_join(args[0] if args else json.loads(raw.split(":", 3)[-1]))
+            except Exception:
+                continue
+    return None
+
+
+def _handshake(session: requests.Session, base: str, project_id: str) -> str:
     params = {"t": int(time.time() * 1000), "projectId": project_id}
     handshake = session.get(f"{base}/socket.io/1/", params=params, timeout=15)
     if handshake.status_code != 200:
@@ -59,63 +104,87 @@ def join_project_tree(session: requests.Session, base_url: str, project_id: str)
     sid = handshake.text.split(":", 1)[0].strip()
     if not sid:
         raise RealtimeError("Socket.IO handshake did not return a session id.")
+    return sid
 
+
+def _join_via_websocket(session: requests.Session, base: str, project_id: str, sid: str) -> dict[str, Any]:
+    parsed = urlparse(base)
+    params = {"t": int(time.time() * 1000), "projectId": project_id}
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     ws_url = f"{ws_scheme}://{parsed.netloc}/socket.io/1/websocket/{sid}?{urlencode(params)}"
     header = [
         f"Cookie: {_cookie_header(session.cookies.get_dict())}",
         f"Origin: {base}",
     ]
-    try:
-        ws = websocket.create_connection(ws_url, header=header, timeout=_JOIN_TIMEOUT_S)
-    except Exception as exc:
-        raise RealtimeError(
-            f"Could not open the Overleaf realtime websocket for {project_id}: {exc}"
-        ) from exc
-
-    project_payload: dict[str, Any] | None = None
+    ws = websocket.create_connection(ws_url, header=header, timeout=_JOIN_TIMEOUT_S)
     deadline = time.monotonic() + _JOIN_TIMEOUT_S
     emitted_join = False
     try:
         while time.monotonic() < deadline:
             try:
                 raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
-                break
+            except websocket.WebSocketTimeoutException as exc:
+                raise RealtimeError("Timed out waiting for joinProjectResponse.") from exc
             if not isinstance(raw, str):
                 continue
             if raw.startswith("2"):
                 ws.send("2::")
                 continue
             if raw.startswith("1::") and not emitted_join:
-                ws.send(f'5:::{{"name":"joinProject","args":[{{"project_id":"{project_id}"}}]}}')
+                ws.send(_JOIN_EVENT.format(project_id=project_id))
                 emitted_join = True
-                continue
-            event = _decode_event(raw)
-            if event is None:
-                continue
-            name, args = event
-            if name in {"joinProjectResponse", "joinProject"} and args:
-                try:
-                    project_payload = root_folder_from_join(args[0] if len(args) == 1 else args)
-                    break
-                except Exception:
-                    logger.debug("Ignored unusable join payload: %s", name)
-                    continue
-            if "rootFolder" in raw:
-                try:
-                    project_payload = root_folder_from_join(args[0] if args else json.loads(raw.split(":", 3)[-1]))
-                    break
-                except Exception:
-                    continue
-        if project_payload is None:
-            raise RealtimeError(
-                f"Overleaf did not return a file tree for project {project_id}. "
-                "Check the project id and that OVERLEAF_SESSION is still valid."
-            )
-        return project_payload
+            root = _root_from_frames([raw])
+            if root is not None:
+                return root
+        raise RealtimeError("Timed out waiting for joinProjectResponse.")
     finally:
         try:
             ws.close()
         except Exception:
             pass
+
+
+def _join_via_xhr(session: requests.Session, base: str, project_id: str, sid: str) -> dict[str, Any]:
+    """HTTP long-poll fallback when the websocket upgrade is blocked (502)."""
+    deadline = time.monotonic() + _JOIN_TIMEOUT_S
+    emitted_join = False
+    while time.monotonic() < deadline:
+        poll = session.get(
+            f"{base}/socket.io/1/xhr-polling/{sid}",
+            params={"t": int(time.time() * 1000), "projectId": project_id},
+            timeout=_JOIN_TIMEOUT_S,
+        )
+        if poll.status_code != 200:
+            raise RealtimeError(f"xhr-polling failed: HTTP {poll.status_code}")
+        frames = split_xhr_payload(poll.text)
+        root = _root_from_frames(frames)
+        if root is not None:
+            return root
+        if any(frame.startswith("1::") for frame in frames) and not emitted_join:
+            posted = session.post(
+                f"{base}/socket.io/1/xhr-polling/{sid}",
+                params={"t": int(time.time() * 1000), "projectId": project_id},
+                data=_JOIN_EVENT.format(project_id=project_id),
+                timeout=15,
+            )
+            if posted.status_code != 200:
+                raise RealtimeError(f"joinProject post failed: HTTP {posted.status_code}")
+            emitted_join = True
+    raise RealtimeError("Timed out waiting for joinProjectResponse over xhr-polling.")
+
+
+def join_project_tree(session: requests.Session, base_url: str, project_id: str) -> dict[str, Any]:
+    """Join Overleaf's legacy Socket.IO channel and return the root folder.
+
+    Overleaf still speaks Socket.IO 0.9 here. Folder ids from this tree are
+    required for uploads. Websocket is tried first; Google's frontend often
+    returns 502 on the upgrade, so xhr-polling is the reliable fallback.
+    """
+    base = base_url.rstrip("/")
+    sid = _handshake(session, base, project_id)
+    try:
+        return _join_via_websocket(session, base, project_id, sid)
+    except Exception as exc:
+        logger.info("Websocket join failed (%s); trying xhr-polling.", exc)
+        sid = _handshake(session, base, project_id)
+        return _join_via_xhr(session, base, project_id, sid)

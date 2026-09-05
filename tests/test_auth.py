@@ -19,7 +19,8 @@ def test_missing_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
     monkeypatch.delenv("OVERLEAF_COOKIE", raising=False)
     monkeypatch.delenv("OVERLEAF_GCLB", raising=False)
-    from overleaf_connect.auth import load_cookies
+    from overleaf_connect import auth
 
+    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
     with pytest.raises(AuthenticationError):
-        load_cookies()
+        auth.load_cookies()
