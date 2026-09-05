@@ -32,13 +32,6 @@ To force a new paste: delete `session.json`, put a fresh value in `.env`, then r
 
 `.cursor/mcp.json` is already wired. After the cookie is in `.env`, restart Cursor and ask it to call `status`.
 
-## CLI smoke checks
-
-```bash
-uv run python -m overleaf_connect status
-uv run python -m overleaf_connect list
-```
-
 ## Tools
 
 | Tool | What it does |
