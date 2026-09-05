@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import logging
+import sys
+from typing import Annotated, Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from .auth import load_cookies
+from .client import OverleafClient
+from .errors import AuthenticationError
+
+logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+logger = logging.getLogger("overleaf_connect")
+
+mcp = MCPServer(
+    "overleaf-connect",
+    instructions=(
+        "Free-tier Overleaf tools that use a browser session cookie "
+        "(OVERLEAF_SESSION), not Git. Call status first if anything fails. "
+        "compile_project writes a local PDF and returns its path plus parsed errors."
+    ),
+)
+
+_client: OverleafClient | None = None
+
+
+def _get_client() -> OverleafClient:
+    global _client
+    if _client is None:
+        _client = OverleafClient(load_cookies())
+    return _client
+
+
+def _fail(exc: Exception) -> dict[str, Any]:
+    return {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+def status() -> dict[str, Any]:
+    """Check whether OVERLEAF_SESSION is set and still a valid Overleaf login."""
+    try:
+        result = _get_client().status()
+        result.setdefault("ok", True)
+        return result
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+def list_projects(
+    include_archived: Annotated[bool, Field(description="Include archived projects")] = False,
+    include_trashed: Annotated[bool, Field(description="Include trashed projects")] = False,
+) -> dict[str, Any]:
+    """List Overleaf projects (id, name, last updated)."""
+    try:
+        projects = _get_client().list_projects(
+            include_archived=include_archived, include_trashed=include_trashed
+        )
+        return {"ok": True, "projects": projects}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def create_project(
+    name: Annotated[str, Field(description="Name of the new blank project")],
+) -> dict[str, Any]:
+    """Create a new blank Overleaf project. Returns id and editor URL."""
+    try:
+        created = _get_client().create_project(name)
+        return {"ok": True, **created}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def duplicate_project(
+    project: Annotated[str, Field(description="Source project id (24-char hex) or exact name")],
+    name: Annotated[str, Field(description="Name for the copied project")],
+) -> dict[str, Any]:
+    """Duplicate an Overleaf project. Returns the new id and editor URL."""
+    try:
+        copied = _get_client().duplicate_project(project, name)
+        return {"ok": True, **copied}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+def list_files(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+) -> dict[str, Any]:
+    """List file and folder paths in an Overleaf project."""
+    try:
+        files = _get_client().list_files(project)
+        return {"ok": True, "files": files}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+def read_file(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+    path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
+) -> dict[str, Any]:
+    """Read a text file from an Overleaf project. Large files are truncated."""
+    try:
+        data = _get_client().read_file(project, path)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def write_file(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+    path: Annotated[str, Field(description="Path inside the project, e.g. sections/intro.tex")],
+    content: Annotated[str, Field(description="Full new file contents (whole-file replace)")],
+    force: Annotated[
+        bool,
+        Field(description="Overwrite even if the file changed since the last read"),
+    ] = False,
+) -> dict[str, Any]:
+    """Create or replace a text file. Missing folders are created.
+
+    Refuses to overwrite a file that changed since the last read_file unless force=True.
+    """
+    try:
+        data = _get_client().write_file(project, path, content, force=force)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def compile_project(
+    project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
+) -> dict[str, Any]:
+    """Compile the project on Overleaf and save output.pdf locally.
+
+    Returns status, local pdf_path on success, and parsed LaTeX errors.
+    """
+    try:
+        data = _get_client().compile(project)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return _fail(exc)
+
+
+def main() -> None:
+    try:
+        load_cookies()
+    except AuthenticationError as exc:
+        logger.warning("%s", exc)
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,54 @@
+# overleaf-connect
+
+MCP server that talks to Overleaf the way the browser does. Works on a **free** account: no Git integration.
+
+Create or duplicate projects, read and write `.tex` files, and compile to a local PDF.
+
+## Setup
+
+```bash
+uv sync
+```
+
+Do **not** put a cookie in yet. The server starts without one; `status` will tell you it is missing.
+
+When you are asked for the cookie:
+
+1. Sign in at [overleaf.com](https://www.overleaf.com/project)
+2. DevTools → Application → Cookies → `https://www.overleaf.com`
+3. Copy the value of `overleaf_session2` (starts with `s%3A`)
+4. Put it in a gitignored `.env`:
+
+```
+OVERLEAF_SESSION=s%3A....
+```
+
+Optional: also copy `GCLB` into `OVERLEAF_GCLB` if compiles or the file tree fail.
+
+## Cursor
+
+`.cursor/mcp.json` is already wired. After the cookie is in `.env`, restart Cursor and ask it to call `status`.
+
+## CLI smoke checks
+
+```bash
+uv run python -m overleaf_connect status
+uv run python -m overleaf_connect list
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `status` | Is the session cookie valid? |
+| `list_projects` | id, name, last updated |
+| `create_project` | blank project |
+| `duplicate_project` | clone an existing project |
+| `list_files` | paths in a project |
+| `read_file` | text contents |
+| `write_file` | whole-file create/replace |
+| `compile_project` | Overleaf compile → local `output.pdf` + parsed errors |
+
+Writes replace the whole file. Do not edit a file while someone is typing in it in the browser.
+
+The session cookie is equivalent to being logged in. Keep it in `.env` only.

@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+import os
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin
+
+import requests
+
+from .auth import load_cookies
+from .errors import (
+    AuthenticationError,
+    CompileError,
+    FileNotFoundError,
+    OverleafError,
+    ProjectNotFoundError,
+    WriteConflictError,
+)
+from .parse import (
+    extract_csrf,
+    extract_projects,
+    flatten_folder,
+    looks_like_project_id,
+    parse_latex_errors,
+)
+from .realtime import join_project_tree
+
+logger = logging.getLogger("overleaf_connect")
+
+DEFAULT_BASE_URL = "https://www.overleaf.com"
+MAX_READ_CHARS = 100_000
+TREE_TTL_S = 15.0
+
+
+def cache_dir(project_id: str) -> Path:
+    override = os.environ.get("OVERLEAF_CACHE_DIR")
+    if override:
+        root = Path(override)
+    elif os.name == "nt":
+        root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "overleaf-connect"
+    else:
+        root = Path.home() / ".cache" / "overleaf-connect"
+    path = root / project_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+class OverleafClient:
+    def __init__(
+        self,
+        cookies: dict[str, str] | None = None,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: float = 30.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._csrf: str | None = None
+        self._tree_cache: dict[str, tuple[float, dict[str, Any], list[dict[str, Any]]]] = {}
+        self._read_hashes: dict[tuple[str, str], str] = {}
+        self.session = requests.Session()
+        self.session.headers.update(
+            {
+                "User-Agent": "overleaf-connect/0.1",
+                "X-Requested-With": "XMLHttpRequest",
+            }
+        )
+        for name, value in (cookies or load_cookies()).items():
+            self.session.cookies.set(name, value, domain="www.overleaf.com", path="/")
+
+    def close(self) -> None:
+        self.session.close()
+
+    def _url(self, path: str) -> str:
+        return urljoin(self.base_url + "/", path.lstrip("/"))
+
+    def _raise_if_logged_out(self, response: requests.Response) -> None:
+        if response.status_code in (401, 403) or "/login" in response.url:
+            raise AuthenticationError(
+                "Overleaf session is missing or expired. Copy a fresh "
+                "overleaf_session2 cookie into OVERLEAF_SESSION."
+            )
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        kwargs.setdefault("timeout", self.timeout)
+        response = self.session.request(method, self._url(path), **kwargs)
+        self._raise_if_logged_out(response)
+        return response
+
+    def _mutating_headers(self) -> dict[str, str]:
+        csrf = self.ensure_csrf()
+        return {
+            "X-CSRF-TOKEN": csrf,
+            "x-csrf-token": csrf,
+            "Referer": f"{self.base_url}/project",
+        }
+
+    def fetch_dashboard(self) -> str:
+        response = self._request("GET", "/project")
+        response.raise_for_status()
+        html = response.text
+        self._csrf = extract_csrf(html)
+        return html
+
+    def ensure_csrf(self) -> str:
+        if not self._csrf:
+            self.fetch_dashboard()
+        if not self._csrf:
+            raise AuthenticationError("Could not obtain a CSRF token.")
+        return self._csrf
+
+    def status(self) -> dict[str, Any]:
+        try:
+            projects = self.list_projects()
+        except AuthenticationError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "project_count": len(projects),
+            "base_url": self.base_url,
+        }
+
+    def list_projects(
+        self,
+        include_archived: bool = False,
+        include_trashed: bool = False,
+    ) -> list[dict[str, Any]]:
+        projects = extract_projects(self.fetch_dashboard())
+        return [
+            project
+            for project in projects
+            if (include_archived or not project["archived"])
+            and (include_trashed or not project["trashed"])
+        ]
+
+    def resolve_project_id(self, name_or_id: str) -> str:
+        value = name_or_id.strip()
+        if looks_like_project_id(value):
+            return value
+        matches = [p for p in self.list_projects(include_archived=True, include_trashed=True) if p["name"] == value]
+        if not matches:
+            raise ProjectNotFoundError(
+                f"No project named {value!r}. Use list_projects to see ids and names."
+            )
+        return matches[0]["id"]
+
+    def create_project(self, name: str, template: str = "blank") -> dict[str, Any]:
+        response = self._request(
+            "POST",
+            "/project/new",
+            json={"projectName": name, "template": template},
+            headers=self._mutating_headers(),
+        )
+        if not response.ok:
+            raise OverleafError(f"Create project failed: HTTP {response.status_code} {response.text[:200]}")
+        data = response.json()
+        project_id = data.get("project_id") or data.get("projectId") or data.get("id")
+        if not project_id:
+            raise OverleafError(f"Create project returned no id: {data}")
+        return {
+            "id": str(project_id),
+            "name": name,
+            "url": f"{self.base_url}/project/{project_id}",
+        }
+
+    def duplicate_project(self, project_id: str, name: str) -> dict[str, Any]:
+        project_id = self.resolve_project_id(project_id)
+        response = self._request(
+            "POST",
+            f"/Project/{project_id}/clone",
+            json={"projectName": name},
+            headers=self._mutating_headers(),
+        )
+        if not response.ok:
+            raise OverleafError(f"Duplicate project failed: HTTP {response.status_code} {response.text[:200]}")
+        data = response.json()
+        new_id = data.get("project_id") or data.get("projectId") or data.get("id")
+        if not new_id:
+            raise OverleafError(f"Duplicate project returned no id: {data}")
+        return {
+            "id": str(new_id),
+            "name": data.get("name") or name,
+            "url": f"{self.base_url}/project/{new_id}",
+            "source_id": project_id,
+        }
+
+    def _tree(self, project_id: str, refresh: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        cached = self._tree_cache.get(project_id)
+        if cached and not refresh and time.monotonic() - cached[0] < TREE_TTL_S:
+            return cached[1], cached[2]
+        root = join_project_tree(self.session, self.base_url, project_id)
+        files = flatten_folder(root)
+        self._tree_cache[project_id] = (time.monotonic(), root, files)
+        return root, files
+
+    def invalidate_tree(self, project_id: str) -> None:
+        self._tree_cache.pop(project_id, None)
+
+    def list_files(self, project_id: str) -> list[dict[str, Any]]:
+        project_id = self.resolve_project_id(project_id)
+        try:
+            _, files = self._tree(project_id)
+            return files
+        except Exception as exc:
+            logger.info("Realtime tree failed (%s); falling back to zip listing.", exc)
+            names = self._zip_names(project_id)
+            return [{"path": name, "id": None, "type": "file"} for name in names]
+
+    def _zip_bytes(self, project_id: str) -> bytes:
+        response = self._request("GET", f"/Project/{project_id}/download/zip")
+        if not response.ok:
+            raise OverleafError(f"Zip download failed: HTTP {response.status_code}")
+        return response.content
+
+    def _zip_names(self, project_id: str) -> list[str]:
+        with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
+            return [name for name in archive.namelist() if not name.endswith("/")]
+
+    def read_file(self, project_id: str, path: str) -> dict[str, Any]:
+        project_id = self.resolve_project_id(project_id)
+        path = path.lstrip("/")
+        content: str | None = None
+        try:
+            _, files = self._tree(project_id)
+            match = next((row for row in files if row["path"] == path and row["type"] == "doc"), None)
+            if match and match.get("id"):
+                response = self._request("GET", f"/Project/{project_id}/doc/{match['id']}/download")
+                if response.ok:
+                    content = response.text
+        except Exception as exc:
+            logger.info("Doc download via tree failed (%s); using zip.", exc)
+
+        if content is None:
+            with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
+                names = [name for name in archive.namelist() if not name.endswith("/")]
+                if path not in names:
+                    raise FileNotFoundError(f"{path!r} not found. Closest: {names[:8]}")
+                raw = archive.read(path)
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise OverleafError(f"{path!r} is not a UTF-8 text file.") from exc
+
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        self._read_hashes[(project_id, path)] = digest
+        truncated = len(content) > MAX_READ_CHARS
+        return {
+            "path": path,
+            "content": content[:MAX_READ_CHARS],
+            "truncated": truncated,
+            "chars": len(content),
+        }
+
+    def _find_folder_id(self, folder: dict[str, Any], parts: list[str], project_id: str) -> str:
+        folder_id = str(folder["_id"])
+        siblings = folder.setdefault("folders", [])
+        for part in parts:
+            match = next((child for child in siblings if child.get("name") == part), None)
+            if match is None:
+                match = self.create_folder(project_id, folder_id, part)
+                siblings.append(match)
+            folder_id = str(match["_id"])
+            siblings = match.setdefault("folders", [])
+        return folder_id
+
+    def create_folder(self, project_id: str, parent_folder_id: str, name: str) -> dict[str, Any]:
+        response = self._request(
+            "POST",
+            f"/project/{project_id}/folder",
+            json={"parent_folder_id": parent_folder_id, "name": name},
+            headers=self._mutating_headers(),
+        )
+        if not response.ok:
+            raise OverleafError(f"Create folder {name!r} failed: HTTP {response.status_code} {response.text[:200]}")
+        data = response.json()
+        data.setdefault("folders", [])
+        data.setdefault("docs", [])
+        data.setdefault("fileRefs", [])
+        return data
+
+    def _delete_entity(self, project_id: str, entity_type: str, entity_id: str) -> None:
+        response = self._request(
+            "DELETE",
+            f"/project/{project_id}/{entity_type}/{entity_id}",
+            headers=self._mutating_headers(),
+        )
+        if response.status_code not in (204, 200):
+            raise OverleafError(
+                f"Delete {entity_type} {entity_id} failed: HTTP {response.status_code} {response.text[:200]}"
+            )
+
+    def write_file(self, project_id: str, path: str, content: str, force: bool = False) -> dict[str, Any]:
+        project_id = self.resolve_project_id(project_id)
+        path = path.lstrip("/")
+        previous = self._read_hashes.get((project_id, path))
+        if previous and not force:
+            try:
+                current = self.read_file(project_id, path)
+            except FileNotFoundError as exc:
+                raise WriteConflictError(
+                    f"{path!r} was deleted on Overleaf since the last read. "
+                    "Pass force=True to recreate it."
+                ) from exc
+            current_hash = hashlib.sha256(current["content"].encode("utf-8")).hexdigest()
+            # read_file overwrites the stored hash; restore the original guard.
+            self._read_hashes[(project_id, path)] = previous
+            if current_hash != previous:
+                raise WriteConflictError(
+                    f"{path!r} changed on Overleaf since the last read. "
+                    "Read it again, or pass force=True to overwrite."
+                )
+
+        root, files = self._tree(project_id, refresh=True)
+        existing = next((row for row in files if row["path"] == path and row["type"] != "folder"), None)
+        if existing and existing.get("id"):
+            self._delete_entity(project_id, existing["type"], str(existing["id"]))
+
+        *dir_parts, filename = path.split("/")
+        folder_id = self._find_folder_id(root, dir_parts, project_id)
+        csrf = self.ensure_csrf()
+        response = self._request(
+            "POST",
+            f"/Project/{project_id}/upload",
+            params={"folder_id": folder_id, "_csrf": csrf},
+            data={"name": filename},
+            files={"qqfile": (filename, content.encode("utf-8"), "text/plain")},
+            headers=self._mutating_headers(),
+        )
+        if not response.ok:
+            raise OverleafError(f"Upload of {path!r} failed: HTTP {response.status_code} {response.text[:200]}")
+        payload = response.json()
+        if payload.get("success") is False:
+            raise OverleafError(f"Overleaf rejected upload of {path!r}: {payload}")
+
+        self.invalidate_tree(project_id)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        self._read_hashes[(project_id, path)] = digest
+        return {"path": path, "bytes": len(content.encode("utf-8")), "entity": payload}
+
+    def compile(self, project_id: str) -> dict[str, Any]:
+        project_id = self.resolve_project_id(project_id)
+        response = self._request(
+            "POST",
+            f"/project/{project_id}/compile",
+            params={"enable_pdf_caching": "true"},
+            json={
+                "check": "silent",
+                "draft": False,
+                "incrementalCompilesEnabled": True,
+                "rootDoc_id": "",
+                "stopOnFirstError": False,
+            },
+            headers=self._mutating_headers(),
+        )
+        if not response.ok:
+            raise CompileError(f"Compile request failed: HTTP {response.status_code} {response.text[:200]}")
+        data = response.json()
+        output_files = data.get("outputFiles") or []
+        pdf_file = next((item for item in output_files if item.get("type") == "pdf"), None)
+        log_file = next((item for item in output_files if item.get("type") == "log"), None)
+        status = data.get("status", "unknown")
+
+        log_text = self._download_output_text(log_file) if log_file else ""
+        errors = parse_latex_errors(log_text) if log_text else []
+        pdf_path = None
+        if status == "success" and pdf_file:
+            pdf_path = str(self._save_pdf(project_id, pdf_file))
+
+        return {
+            "project_id": project_id,
+            "status": status,
+            "pdf_path": pdf_path,
+            "errors": errors,
+            "log_excerpt": log_text[-4000:] if log_text else None,
+        }
+
+    def _absolute_output_url(self, item: dict[str, Any]) -> str:
+        url = item.get("url") or ""
+        if url.startswith("http://") or url.startswith("https://"):
+            return url
+        return self._url(url)
+
+    def _download_output_text(self, item: dict[str, Any]) -> str:
+        url = self._absolute_output_url(item)
+        response = self.session.get(url, timeout=self.timeout)
+        if not response.ok:
+            return ""
+        return response.text
+
+    def _save_pdf(self, project_id: str, item: dict[str, Any]) -> Path:
+        url = self._absolute_output_url(item)
+        response = self.session.get(url, timeout=self.timeout)
+        if not response.ok:
+            raise CompileError(f"PDF download failed: HTTP {response.status_code}")
+        dest = cache_dir(project_id) / "output.pdf"
+        dest.write_bytes(response.content)
+        return dest

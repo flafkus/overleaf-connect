@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "uv",
+      "args": ["run", "overleaf-connect"]
+    }
+  }
+}
