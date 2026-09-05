@@ -16,8 +16,6 @@ from .errors import AuthenticationError
 logger = logging.getLogger("overleaf_connect")
 
 SESSION_ENV = "OVERLEAF_SESSION"
-GCLB_ENV = "OVERLEAF_GCLB"
-COOKIE_ENV = "OVERLEAF_COOKIE"
 HOME_DIR_ENV = "OVERLEAF_HOME_DIR"
 SESSION_FILE_ENV = "OVERLEAF_SESSION_FILE"
 TRACKED_COOKIES = ("overleaf_session2", "GCLB")
@@ -59,22 +57,16 @@ def parse_cookie_header(raw: str) -> dict[str, str]:
 
 
 def cookies_from_env() -> dict[str, str]:
-    cookies: dict[str, str] = {}
-    raw_header = os.environ.get(COOKIE_ENV, "").strip()
-    if raw_header:
-        cookies.update(parse_cookie_header(raw_header))
-
-    session = os.environ.get(SESSION_ENV, "").strip()
-    if session:
-        if "overleaf_session2=" in session or ";" in session:
-            cookies.update(parse_cookie_header(session))
-        else:
-            cookies["overleaf_session2"] = session
-
-    gclb = os.environ.get(GCLB_ENV, "").strip()
-    if gclb:
-        cookies["GCLB"] = gclb
-    return {key: value for key, value in cookies.items() if key in TRACKED_COOKIES and value}
+    raw = os.environ.get(SESSION_ENV, "").strip()
+    if not raw:
+        return {}
+    if "=" in raw or ";" in raw:
+        parsed = parse_cookie_header(raw)
+        cookies = {key: value for key, value in parsed.items() if key in TRACKED_COOKIES and value}
+        if "overleaf_session2" not in cookies and raw:
+            cookies["overleaf_session2"] = raw
+        return cookies
+    return {"overleaf_session2": raw}
 
 
 def load_session_file(path: Path | None = None) -> tuple[dict[str, str], float | None, int | None]:

@@ -15,13 +15,14 @@ Do **not** put a cookie in yet. The server starts without one; `status` will tel
 When you are asked for the cookie:
 
 1. Sign in at [overleaf.com](https://www.overleaf.com/project)
-2. DevTools → Application → Cookies → `https://www.overleaf.com`
-3. Copy the value of `overleaf_session2` (starts with `s%3A`)
-4. Put it in a gitignored `.env`:
+2. DevTools → Network → reload the project list → click any `overleaf.com` request → copy the full `Cookie` request header
+3. Put that whole string in a gitignored `.env`:
 
 ```
-OVERLEAF_SESSION=s%3A....
+OVERLEAF_SESSION=overleaf_session2=s%3A....; GCLB=....
 ```
+
+A bare `overleaf_session2` value (`s%3A....`) still works.
 
 After the first successful request, Overleaf rolls that cookie and the server saves it to `%LOCALAPPDATA%\\overleaf-connect\\session.json` (or `~/.overleaf-connect/session.json`). Later starts use the saved value, so you only paste again if you stop using it for about five days.
 

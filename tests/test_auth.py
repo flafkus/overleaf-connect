@@ -35,10 +35,23 @@ def test_project_id_shape() -> None:
     assert not looks_like_project_id("My Paper")
 
 
+def test_session_env_parses_full_cookie_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setenv(
+        "OVERLEAF_SESSION",
+        "overleaf_session2=s%3Aabc; GCLB=xyz; other=ignore",
+    )
+    from overleaf_connect import auth
+
+    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
+    cookies = auth.load_cookies()
+    assert cookies["overleaf_session2"] == "s%3Aabc"
+    assert cookies["GCLB"] == "xyz"
+    assert "other" not in cookies
+
+
 def test_missing_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
-    monkeypatch.delenv("OVERLEAF_COOKIE", raising=False)
-    monkeypatch.delenv("OVERLEAF_GCLB", raising=False)
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "missing.json"))
     from overleaf_connect import auth
 
