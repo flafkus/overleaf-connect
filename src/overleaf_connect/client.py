@@ -36,6 +36,7 @@ from .realtime import join_project_tree
 logger = logging.getLogger("overleaf_connect")
 
 DEFAULT_BASE_URL = "https://www.overleaf.com"
+OUTPUT_DIR_ENV = "OVERLEAF_OUTPUT_DIR"
 MAX_READ_CHARS = 100_000
 TREE_TTL_S = 15.0
 
@@ -51,6 +52,12 @@ def cache_dir(project_id: str) -> Path:
     path = root / project_id
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def output_dir() -> Path:
+    configured = os.environ.get(OUTPUT_DIR_ENV, "").strip()
+    root = Path(configured).expanduser() if configured else Path.cwd() / "output"
+    return root.resolve()
 
 
 class OverleafClient:
@@ -152,13 +159,20 @@ class OverleafClient:
         self,
         include_archived: bool = False,
         include_trashed: bool = False,
+        include_owner_email: bool = False,
     ) -> list[dict[str, Any]]:
         projects = extract_projects(self.fetch_dashboard())
-        return [
+        filtered = [
             project
             for project in projects
             if (include_archived or not project["archived"])
             and (include_trashed or not project["trashed"])
+        ]
+        if include_owner_email:
+            return filtered
+        return [
+            {key: value for key, value in project.items() if key != "owner_email"}
+            for project in filtered
         ]
 
     def resolve_project_id(self, name_or_id: str) -> str:
@@ -464,13 +478,23 @@ class OverleafClient:
 
     def download_pdf(self, project_id: str, dest: str) -> dict[str, Any]:
         """Compile and copy the PDF to dest (file path or directory)."""
+        allowed_root = output_dir()
+        requested = Path(dest).expanduser()
+        dest_path = requested.resolve() if requested.is_absolute() else (allowed_root / requested).resolve()
+        try:
+            dest_path.relative_to(allowed_root)
+        except ValueError as exc:
+            raise OverleafError(
+                f"PDF destination must be inside {allowed_root}. "
+                f"Set {OUTPUT_DIR_ENV} to choose a different allowed directory."
+            ) from exc
+
         compiled = self.compile(project_id)
         if compiled.get("status") != "success" or not compiled.get("pdf_path"):
             raise CompileError(
                 f"Project did not compile successfully (status={compiled.get('status')}). "
                 f"Errors: {compiled.get('errors')}"
             )
-        dest_path = Path(dest).expanduser()
         if dest_path.suffix.lower() == ".pdf":
             dest_path.parent.mkdir(parents=True, exist_ok=True)
         else:

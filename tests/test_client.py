@@ -183,3 +183,70 @@ def test_client_retries_only_idempotent_http_methods() -> None:
     assert 429 in retry.status_forcelist
     assert "GET" in retry.allowed_methods
     assert "POST" not in retry.allowed_methods
+
+
+def test_list_projects_redacts_owner_email_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client()
+    monkeypatch.setattr(client, "fetch_dashboard", lambda: "<html></html>")
+    monkeypatch.setattr(
+        "overleaf_connect.client.extract_projects",
+        lambda html: [
+            {
+                "id": PROJECT_ID,
+                "name": "Paper",
+                "archived": False,
+                "trashed": False,
+                "owner_email": "owner@example.com",
+            }
+        ],
+    )
+
+    redacted = client.list_projects()
+    included = client.list_projects(include_owner_email=True)
+
+    assert "owner_email" not in redacted[0]
+    assert included[0]["owner_email"] == "owner@example.com"
+
+
+def test_download_pdf_rejects_destination_outside_allowed_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    client = _client()
+    allowed = tmp_path / "allowed"
+    monkeypatch.setenv("OVERLEAF_OUTPUT_DIR", str(allowed))
+    monkeypatch.setattr(
+        client,
+        "compile",
+        lambda project_id: pytest.fail("compile should not run for an invalid destination"),
+    )
+
+    with pytest.raises(OverleafError, match="must be inside"):
+        client.download_pdf(PROJECT_ID, str(tmp_path / "outside.pdf"))
+
+
+def test_download_pdf_resolves_relative_destination_under_allowed_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    client = _client()
+    allowed = tmp_path / "allowed"
+    cached = tmp_path / "cached.pdf"
+    cached.write_bytes(b"%PDF-test")
+    monkeypatch.setenv("OVERLEAF_OUTPUT_DIR", str(allowed))
+    monkeypatch.setattr(
+        client,
+        "compile",
+        lambda project_id: {
+            "project_id": project_id,
+            "status": "success",
+            "pdf_path": str(cached),
+            "errors": [],
+        },
+    )
+
+    result = client.download_pdf(PROJECT_ID, "papers/result.pdf")
+
+    expected = allowed / "papers" / "result.pdf"
+    assert expected.read_bytes() == b"%PDF-test"
+    assert result["pdf_path"] == str(expected.resolve())

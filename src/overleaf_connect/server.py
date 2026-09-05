@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import sys
+from threading import Lock
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .auth import load_cookies
+from .auth import cookies_from_jar, load_cookies
 from .client import OverleafClient
 from .errors import AuthenticationError
 
@@ -26,20 +27,32 @@ mcp = MCPServer(
 )
 
 _client: OverleafClient | None = None
+_client_source_cookies: dict[str, str] = {}
+_client_lock = Lock()
 
 
 def _get_client() -> OverleafClient:
-    global _client
-    if _client is None:
-        _client = OverleafClient(load_cookies())
-    return _client
+    global _client, _client_source_cookies
+    cookies = load_cookies()
+    with _client_lock:
+        if _client is not None and cookies != _client_source_cookies:
+            current, _expires = cookies_from_jar(_client.session)
+            if all(current.get(name) == value for name, value in cookies.items()):
+                _client_source_cookies = cookies.copy()
+            else:
+                _client.close()
+                _client = None
+        if _client is None:
+            _client = OverleafClient(cookies)
+            _client_source_cookies = cookies.copy()
+        return _client
 
 
 def _fail(exc: Exception) -> dict[str, Any]:
     return {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def status() -> dict[str, Any]:
     """Check whether OVERLEAF_SESSION is set and still a valid Overleaf login."""
     try:
@@ -50,22 +63,32 @@ def status() -> dict[str, Any]:
         return _fail(exc)
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def list_projects(
     include_archived: Annotated[bool, Field(description="Include archived projects")] = False,
     include_trashed: Annotated[bool, Field(description="Include trashed projects")] = False,
+    include_owner_email: Annotated[
+        bool,
+        Field(description="Include project owner email addresses in the response"),
+    ] = False,
 ) -> dict[str, Any]:
     """List Overleaf projects (id, name, last updated)."""
     try:
         projects = _get_client().list_projects(
-            include_archived=include_archived, include_trashed=include_trashed
+            include_archived=include_archived,
+            include_trashed=include_trashed,
+            include_owner_email=include_owner_email,
         )
         return {"ok": True, "projects": projects}
     except Exception as exc:
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+    )
+)
 def create_project(
     name: Annotated[str, Field(description="Name of the new blank project")],
 ) -> dict[str, Any]:
@@ -77,7 +100,11 @@ def create_project(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+    )
+)
 def duplicate_project(
     project: Annotated[str, Field(description="Source project id (24-char hex) or exact name")],
     name: Annotated[str, Field(description="Name for the copied project")],
@@ -90,7 +117,7 @@ def duplicate_project(
         return _fail(exc)
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def list_files(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:
@@ -102,7 +129,7 @@ def list_files(
         return _fail(exc)
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 def read_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
@@ -115,7 +142,11 @@ def read_file(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+    )
+)
 def write_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. sections/intro.tex")],
@@ -136,7 +167,11 @@ def write_file(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+    )
+)
 def edit_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
@@ -165,7 +200,11 @@ def edit_file(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+    )
+)
 def trash_project(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:
@@ -177,12 +216,21 @@ def trash_project(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+    )
+)
 def download_pdf(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     dest: Annotated[
         str,
-        Field(description="Local file path ending in .pdf, or a directory to write output.pdf"),
+        Field(
+            description=(
+                "Path relative to OVERLEAF_OUTPUT_DIR (default: ./output), ending in "
+                ".pdf or naming a directory for output.pdf"
+            )
+        ),
     ],
 ) -> dict[str, Any]:
     """Compile the project and copy the PDF to dest.
@@ -196,7 +244,11 @@ def download_pdf(
         return _fail(exc)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+    )
+)
 def compile_project(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:

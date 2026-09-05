@@ -9,7 +9,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 from .errors import AuthenticationError
 
@@ -21,11 +21,20 @@ SESSION_FILE_ENV = "OVERLEAF_SESSION_FILE"
 TRACKED_COOKIES = ("overleaf_session2", "GCLB")
 
 
-def load_dotenv_files() -> None:
-    """Load `.env` from cwd and the repo root without overriding real env vars."""
-    load_dotenv()
+def dotenv_cookies() -> tuple[dict[str, str], float | None]:
+    """Read the first configured `.env` cookie without mutating process env."""
     repo_root = Path(__file__).resolve().parents[2]
-    load_dotenv(repo_root / ".env")
+    paths = [Path.cwd() / ".env", repo_root / ".env"]
+    seen: set[Path] = set()
+    for path in paths:
+        resolved = path.resolve()
+        if resolved in seen or not path.exists():
+            continue
+        seen.add(resolved)
+        raw = str(dotenv_values(path).get(SESSION_ENV) or "").strip()
+        if raw:
+            return cookies_from_raw(raw), path.stat().st_mtime
+    return {}, None
 
 
 def home_dir() -> Path:
@@ -44,20 +53,14 @@ def session_file() -> Path:
     return home_dir() / "session.json"
 
 
-def env_file_mtime() -> float | None:
-    repo_root = Path(__file__).resolve().parents[2]
-    mtimes = [path.stat().st_mtime for path in (Path.cwd() / ".env", repo_root / ".env") if path.exists()]
-    return max(mtimes) if mtimes else None
-
-
 def parse_cookie_header(raw: str) -> dict[str, str]:
     jar = SimpleCookie()
     jar.load(raw.strip())
     return {key: morsel.value for key, morsel in jar.items()}
 
 
-def cookies_from_env() -> dict[str, str]:
-    raw = os.environ.get(SESSION_ENV, "").strip()
+def cookies_from_raw(raw: str) -> dict[str, str]:
+    raw = raw.strip()
     if not raw:
         return {}
     if "=" in raw or ";" in raw:
@@ -67,6 +70,10 @@ def cookies_from_env() -> dict[str, str]:
             cookies["overleaf_session2"] = raw
         return cookies
     return {"overleaf_session2": raw}
+
+
+def cookies_from_env() -> dict[str, str]:
+    return cookies_from_raw(os.environ.get(SESSION_ENV, ""))
 
 
 def load_session_file(path: Path | None = None) -> tuple[dict[str, str], float | None, int | None]:
@@ -141,18 +148,20 @@ def persist_session(session: Any) -> Path | None:
 
 
 def load_cookies() -> dict[str, str]:
-    """Load cookies from the persisted session file, falling back to `.env`.
+    """Load cookies from process env, the persisted session, or `.env`.
 
-    The file wins while it is the rolled session. A newer `.env` (user pasted a
-    fresh cookie) overrides the file.
+    An explicit process environment value always wins. Otherwise, the session
+    file wins while it is the rolled session, unless `.env` is newer.
     """
-    load_dotenv_files()
-    env_cookies = cookies_from_env()
+    process_cookies = cookies_from_env()
+    if process_cookies.get("overleaf_session2"):
+        return process_cookies
+
+    env_cookies, env_mtime = dotenv_cookies()
     file_cookies, file_mtime, _expires = load_session_file()
 
     if file_cookies.get("overleaf_session2") and env_cookies.get("overleaf_session2"):
         if file_cookies["overleaf_session2"] != env_cookies["overleaf_session2"]:
-            env_mtime = env_file_mtime()
             if env_mtime is not None and file_mtime is not None and env_mtime > file_mtime:
                 return env_cookies
         return file_cookies

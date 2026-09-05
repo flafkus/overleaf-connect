@@ -28,6 +28,18 @@ After the first successful request, Overleaf rolls that cookie and the server sa
 
 To force a new paste: delete `session.json`, put a fresh value in `.env`, then restart Cursor.
 
+An `OVERLEAF_SESSION` set directly in the process environment takes precedence
+over both `.env` and the saved session. Use `.env` instead of a permanent
+process setting if you want saved cookie rotation to carry across restarts.
+Other optional locations:
+
+```text
+OVERLEAF_HOME_DIR=...      # directory containing session.json
+OVERLEAF_SESSION_FILE=...  # exact session file path
+OVERLEAF_CACHE_DIR=...     # compiled PDF cache
+OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
+```
+
 ## Cursor
 
 `.cursor/mcp.json` is already wired. After the cookie is in `.env`, restart Cursor and ask it to call `status`.
@@ -37,7 +49,7 @@ To force a new paste: delete `session.json`, put a fresh value in `.env`, then r
 | Tool | What it does |
 |---|---|
 | `status` | Is the session cookie valid? |
-| `list_projects` | id, name, last updated |
+| `list_projects` | id, name, last updated; owner email is opt-in |
 | `create_project` | blank project |
 | `duplicate_project` | clone an existing project |
 | `list_files` | paths in a project |
@@ -45,7 +57,7 @@ To force a new paste: delete `session.json`, put a fresh value in `.env`, then r
 | `write_file` | whole-file create/replace |
 | `edit_file` | exact old/new replace in a file |
 | `compile_project` | Overleaf compile → cache `output.pdf` + parsed errors |
-| `download_pdf` | compile and copy the PDF to a path you choose |
+| `download_pdf` | compile and copy under `OVERLEAF_OUTPUT_DIR` (default `./output`) |
 | `trash_project` | move a project to Overleaf trash |
 
 Writes replace the whole file. Do not edit a file while someone is typing in it in the browser.

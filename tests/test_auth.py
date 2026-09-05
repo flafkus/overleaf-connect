@@ -43,7 +43,6 @@ def test_session_env_parses_full_cookie_header(monkeypatch: pytest.MonkeyPatch, 
     )
     from overleaf_connect import auth
 
-    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
     cookies = auth.load_cookies()
     assert cookies["overleaf_session2"] == "s%3Aabc"
     assert cookies["GCLB"] == "xyz"
@@ -55,29 +54,23 @@ def test_missing_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "missing.json"))
     from overleaf_connect import auth
 
-    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
+    monkeypatch.setattr(auth, "dotenv_cookies", lambda: ({}, None))
     with pytest.raises(AuthenticationError):
         auth.load_cookies()
 
 
 def test_session_file_beats_older_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     session_path = tmp_path / "session.json"
-    env_path = tmp_path / ".env"
     save_session_file({"overleaf_session2": "from-file"}, path=session_path)
-    env_path.write_text("OVERLEAF_SESSION=from-env\n", encoding="utf-8")
-    os_utime = env_path.stat()
-    older = os_utime.st_mtime - 100
-    env_path.touch()
-    import os
-
-    os.utime(env_path, (older, older))
-
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
-    monkeypatch.setenv("OVERLEAF_SESSION", "from-env")
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
     from overleaf_connect import auth
 
-    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
-    monkeypatch.setattr(auth, "env_file_mtime", lambda: older)
+    monkeypatch.setattr(
+        auth,
+        "dotenv_cookies",
+        lambda: ({"overleaf_session2": "from-env"}, session_path.stat().st_mtime - 100),
+    )
     assert auth.load_cookies()["overleaf_session2"] == "from-file"
 
 
@@ -88,12 +81,27 @@ def test_newer_env_overrides_session_file(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     os.utime(session_path, (1, 1))
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
-    monkeypatch.setenv("OVERLEAF_SESSION", "from-env")
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
     from overleaf_connect import auth
 
-    monkeypatch.setattr(auth, "load_dotenv_files", lambda: None)
-    monkeypatch.setattr(auth, "env_file_mtime", lambda: 100.0)
+    monkeypatch.setattr(
+        auth,
+        "dotenv_cookies",
+        lambda: ({"overleaf_session2": "from-env"}, 100.0),
+    )
     assert auth.load_cookies()["overleaf_session2"] == "from-env"
+
+
+def test_process_env_overrides_session_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "session.json"
+    save_session_file({"overleaf_session2": "from-file"}, path=session_path)
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
+    monkeypatch.setenv("OVERLEAF_SESSION", "from-process")
+    from overleaf_connect import auth
+
+    assert auth.load_cookies()["overleaf_session2"] == "from-process"
 
 
 def test_persist_session_writes_rolled_cookie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

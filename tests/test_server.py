@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -30,6 +31,14 @@ class _ListFilesClient:
         }
 
 
+class _ListProjectsClient:
+    def list_projects(self, **kwargs: Any) -> list[dict[str, Any]]:
+        result = [{"id": "project-id", "name": "Paper"}]
+        if kwargs["include_owner_email"]:
+            result[0]["owner_email"] = "owner@example.com"
+        return result
+
+
 @pytest.mark.parametrize(
     ("status", "expected_ok"),
     [("success", True), ("error", False), ("unknown", False)],
@@ -54,3 +63,60 @@ def test_list_files_preserves_source_and_warning(monkeypatch: pytest.MonkeyPatch
     assert result["ok"] is True
     assert result["source"] == "zip"
     assert result["warning"] == "Realtime metadata unavailable."
+
+
+def test_list_projects_owner_email_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "_get_client", lambda: _ListProjectsClient())
+
+    redacted = server.list_projects()
+    included = server.list_projects(include_owner_email=True)
+
+    assert "owner_email" not in redacted["projects"][0]
+    assert included["projects"][0]["owner_email"] == "owner@example.com"
+
+
+def test_get_client_reloads_changed_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    credentials = {"overleaf_session2": "first"}
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "load_cookies", lambda: credentials.copy())
+
+    first = server._get_client()
+    credentials["overleaf_session2"] = "second"
+    second = server._get_client()
+
+    assert second is not first
+    assert second.session.cookies.get("overleaf_session2") == "second"
+    second.close()
+
+
+def test_get_client_keeps_rolled_session_when_source_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_client_source_cookies", {})
+    monkeypatch.setattr(
+        server,
+        "load_cookies",
+        lambda: {"overleaf_session2": "configured"},
+    )
+
+    first = server._get_client()
+    first.session.cookies.set(
+        "overleaf_session2",
+        "rolled",
+        domain="www.overleaf.com",
+        path="/",
+    )
+    second = server._get_client()
+
+    assert second is first
+    second.close()
+
+
+def test_registered_tools_have_external_and_destructive_annotations() -> None:
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+
+    assert tools["status"].annotations.open_world_hint is True
+    assert tools["read_file"].annotations.read_only_hint is True
+    assert tools["trash_project"].annotations.destructive_hint is True
+    assert tools["download_pdf"].annotations.destructive_hint is True
