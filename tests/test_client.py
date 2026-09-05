@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import pytest
@@ -18,7 +19,7 @@ def _client() -> OverleafClient:
 def test_write_conflict_check_reads_full_large_file(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client()
     content = "x" * 100_001
-    client._read_hashes[(PROJECT_ID, "main.tex")] = __import__("hashlib").sha256(
+    client._read_hashes[(PROJECT_ID, "main.tex")] = hashlib.sha256(
         content.encode("utf-8")
     ).hexdigest()
     full_flags: list[bool] = []
@@ -115,3 +116,70 @@ def test_write_does_not_delete_when_backup_cannot_be_downloaded(
         client.write_file(PROJECT_ID, "main.tex", "replacement")
 
     assert not deleted
+
+
+def test_duplicate_project_names_require_an_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client()
+    monkeypatch.setattr(
+        client,
+        "list_projects",
+        lambda **kwargs: [
+            {"id": PROJECT_ID, "name": "Paper"},
+            {"id": "74b7a81751e4d5f6a88f3981", "name": "Paper"},
+        ],
+    )
+
+    with pytest.raises(OverleafError, match="Use the project id"):
+        client.resolve_project_id("Paper")
+
+
+def test_list_files_reports_zip_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client()
+    monkeypatch.setattr(client, "resolve_project_id", lambda value: PROJECT_ID)
+    monkeypatch.setattr(
+        client,
+        "_tree",
+        lambda project_id: (_ for _ in ()).throw(OverleafError("realtime unavailable")),
+    )
+    monkeypatch.setattr(client, "_zip_names", lambda project_id: ["main.tex"])
+
+    result = client.list_files(PROJECT_ID)
+
+    assert result["source"] == "zip"
+    assert result["files"] == [{"path": "main.tex", "id": None, "type": "file"}]
+    assert "writes may fail" in result["warning"]
+
+
+def test_compile_artifact_download_uses_authenticated_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client()
+    calls: list[tuple[str, str]] = []
+
+    class _Response:
+        ok = True
+        text = "compile log"
+
+    def fake_request(method: str, path: str, **kwargs: Any) -> _Response:
+        calls.append((method, path))
+        return _Response()
+
+    monkeypatch.setattr(client, "_request", fake_request)
+
+    result = client._download_output_text(
+        {"url": "https://www.overleaf.com/output/log"},
+        {"clsiserverid": "server-1"},
+    )
+
+    assert result == "compile log"
+    assert calls == [("GET", "https://www.overleaf.com/output/log")]
+
+
+def test_client_retries_only_idempotent_http_methods() -> None:
+    client = _client()
+    retry = client.session.get_adapter("https://").max_retries
+
+    assert retry.total == 3
+    assert 429 in retry.status_forcelist
+    assert "GET" in retry.allowed_methods
+    assert "POST" not in retry.allowed_methods

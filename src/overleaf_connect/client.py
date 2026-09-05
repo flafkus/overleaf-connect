@@ -11,6 +11,8 @@ from typing import Any
 from urllib.parse import urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from .auth import load_cookies, persist_session, session_status
 from .errors import (
@@ -70,6 +72,20 @@ class OverleafClient:
                 "X-Requested-With": "XMLHttpRequest",
             }
         )
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            status=3,
+            backoff_factor=0.4,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+            respect_retry_after_header=True,
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         for name, value in (cookies or load_cookies()).items():
             self.session.cookies.set(name, value, domain="www.overleaf.com", path="/")
 
@@ -89,7 +105,10 @@ class OverleafClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         kwargs.setdefault("timeout", self.timeout)
-        response = self.session.request(method, self._url(path), **kwargs)
+        try:
+            response = self.session.request(method, self._url(path), **kwargs)
+        except requests.RequestException as exc:
+            raise OverleafError(f"Overleaf {method.upper()} request failed: {exc}") from exc
         self._raise_if_logged_out(response)
         if response.ok or response.status_code == 204:
             persist_session(self.session)
@@ -151,6 +170,10 @@ class OverleafClient:
             raise ProjectNotFoundError(
                 f"No project named {value!r}. Use list_projects to see ids and names."
             )
+        if len(matches) > 1:
+            raise ProjectNotFoundError(
+                f"Found {len(matches)} projects named {value!r}. Use the project id instead."
+            )
         return matches[0]["id"]
 
     def create_project(self, name: str, template: str = "blank") -> dict[str, Any]:
@@ -205,15 +228,22 @@ class OverleafClient:
     def invalidate_tree(self, project_id: str) -> None:
         self._tree_cache.pop(project_id, None)
 
-    def list_files(self, project_id: str) -> list[dict[str, Any]]:
+    def list_files(self, project_id: str) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)
         try:
             _, files = self._tree(project_id)
-            return files
+            return {"files": files, "source": "realtime", "warning": None}
         except Exception as exc:
             logger.info("Realtime tree failed (%s); falling back to zip listing.", exc)
             names = self._zip_names(project_id)
-            return [{"path": name, "id": None, "type": "file"} for name in names]
+            return {
+                "files": [{"path": name, "id": None, "type": "file"} for name in names],
+                "source": "zip",
+                "warning": (
+                    "Realtime file metadata was unavailable. This listing came from the "
+                    "project ZIP, so entity ids are missing and writes may fail."
+                ),
+            }
 
     def _zip_bytes(self, project_id: str) -> bytes:
         response = self._request("GET", f"/Project/{project_id}/download/zip")
@@ -236,6 +266,7 @@ class OverleafClient:
         project_id = self.resolve_project_id(project_id)
         path = path.lstrip("/")
         content: str | None = None
+        source = "realtime"
         try:
             _, files = self._tree(project_id)
             match = next((row for row in files if row["path"] == path and row["type"] == "doc"), None)
@@ -247,6 +278,7 @@ class OverleafClient:
             logger.info("Doc download via tree failed (%s); using zip.", exc)
 
         if content is None:
+            source = "zip"
             with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
                 names = [name for name in archive.namelist() if not name.endswith("/")]
                 if path not in names:
@@ -265,6 +297,12 @@ class OverleafClient:
             "content": content if full else content[:MAX_READ_CHARS],
             "truncated": truncated and not full,
             "chars": len(content),
+            "source": source,
+            "warning": (
+                "Realtime document access was unavailable; content was read from the project ZIP."
+                if source == "zip"
+                else None
+            ),
         }
 
     def _find_folder_id(self, folder: dict[str, Any], parts: list[str], project_id: str) -> str:
@@ -489,14 +527,15 @@ class OverleafClient:
 
     def _download_output_text(self, item: dict[str, Any], params: dict[str, Any]) -> str:
         url = self._absolute_output_url(item)
-        response = self.session.get(url, params=params, timeout=self.timeout)
+        response = self._request("GET", url, params=params)
         if not response.ok:
+            logger.warning("Compile log download failed: HTTP %s", response.status_code)
             return ""
         return response.text
 
     def _save_pdf(self, project_id: str, item: dict[str, Any], params: dict[str, Any]) -> Path:
         url = self._absolute_output_url(item)
-        response = self.session.get(url, params=params, timeout=self.timeout)
+        response = self._request("GET", url, params=params)
         if not response.ok:
             raise CompileError(f"PDF download failed: HTTP {response.status_code}")
         dest = cache_dir(project_id) / "output.pdf"

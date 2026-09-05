@@ -96,8 +96,8 @@ def list_files(
 ) -> dict[str, Any]:
     """List file and folder paths in an Overleaf project."""
     try:
-        files = _get_client().list_files(project)
-        return {"ok": True, "files": files}
+        data = _get_client().list_files(project)
+        return {"ok": True, **data}
     except Exception as exc:
         return _fail(exc)
 
