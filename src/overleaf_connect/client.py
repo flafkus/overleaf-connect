@@ -629,7 +629,7 @@ class OverleafClient:
 
     def _absolute_output_url(self, item: dict[str, Any]) -> str:
         url = item.get("url") or ""
-        if url.startswith("http://") or url.startswith("https://"):
+        if url.startswith(("http://", "https://")):
             return url
         return self._url(url)
 

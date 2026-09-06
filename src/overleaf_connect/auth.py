@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import stat
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
@@ -114,7 +114,7 @@ def save_session_file(
         for key in TRACKED_COOKIES
         if cookies.get(key)
     }
-    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+    payload["updated_at"] = datetime.now(UTC).isoformat()
     if expires is not None:
         payload["expires"] = expires
     if seed:
@@ -199,5 +199,5 @@ def session_status() -> dict[str, Any]:
         "seed_recorded": bool(seed),
     }
     if expires:
-        info["expires_at"] = datetime.fromtimestamp(expires, timezone.utc).isoformat()
+        info["expires_at"] = datetime.fromtimestamp(expires, UTC).isoformat()
     return info
