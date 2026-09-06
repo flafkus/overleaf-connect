@@ -5,6 +5,7 @@ from overleaf_connect.parse import (
     flatten_folder,
     parse_latex_errors,
     replace_exactly,
+    root_doc_id_from_join,
     root_folder_from_join,
 )
 
@@ -116,3 +117,20 @@ def test_replace_exactly_missing() -> None:
         assert "not found" in str(exc)
     else:
         raise AssertionError("expected EditError")
+
+
+def test_root_doc_id_is_read_from_the_join_payload() -> None:
+    payload = {
+        "project": {
+            "_id": "proj1",
+            "rootDoc_id": "doc-main",
+            "rootFolder": [{"_id": "root1", "docs": [], "fileRefs": [], "folders": []}],
+        }
+    }
+    assert root_doc_id_from_join(payload) == "doc-main"
+
+
+def test_root_doc_id_is_none_when_absent_or_unparseable() -> None:
+    payload = {"rootFolder": [{"_id": "root1"}]}
+    assert root_doc_id_from_join(payload) is None
+    assert root_doc_id_from_join("not a payload") is None

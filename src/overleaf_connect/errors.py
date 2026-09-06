@@ -10,7 +10,7 @@ class ProjectNotFoundError(OverleafError):
     """No project matches the given id or name."""
 
 
-class FileNotFoundError(OverleafError):
+class RemoteFileNotFoundError(OverleafError):
     """Path does not exist in the project."""
 
 

@@ -7,7 +7,7 @@ import os
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urljoin
 
 import requests
@@ -18,9 +18,9 @@ from .auth import load_cookies, persist_session, session_status
 from .errors import (
     AuthenticationError,
     CompileError,
-    FileNotFoundError,
     OverleafError,
     ProjectNotFoundError,
+    RemoteFileNotFoundError,
     WriteConflictError,
 )
 from .parse import (
@@ -39,6 +39,25 @@ DEFAULT_BASE_URL = "https://www.overleaf.com"
 OUTPUT_DIR_ENV = "OVERLEAF_OUTPUT_DIR"
 MAX_READ_CHARS = 100_000
 TREE_TTL_S = 15.0
+
+
+class ReadState(NamedTuple):
+    """What the caller last saw for a file, used to guard the next write."""
+
+    digest: str
+    truncated: bool
+
+
+def content_digest(text: str) -> str:
+    """Digest of `text` ignoring differences Overleaf introduces on its own.
+
+    Uploaded docs come back split into lines and rejoined with newlines, so a file
+    written with CRLF or without a trailing newline is not byte-identical on the
+    next read. Hashing a canonical form keeps that from looking like someone
+    else edited the file.
+    """
+    canonical = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def cache_dir(project_id: str) -> Path:
@@ -71,7 +90,8 @@ class OverleafClient:
         self.timeout = timeout
         self._csrf: str | None = None
         self._tree_cache: dict[str, tuple[float, dict[str, Any], list[dict[str, Any]]]] = {}
-        self._read_hashes: dict[tuple[str, str], str] = {}
+        self._read_hashes: dict[tuple[str, str], ReadState] = {}
+        self._root_doc_ids: dict[str, str | None] = {}
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -234,9 +254,10 @@ class OverleafClient:
         cached = self._tree_cache.get(project_id)
         if cached and not refresh and time.monotonic() - cached[0] < TREE_TTL_S:
             return cached[1], cached[2]
-        root = join_project_tree(self.session, self.base_url, project_id)
+        root, root_doc_id = join_project_tree(self.session, self.base_url, project_id)
         files = flatten_folder(root)
         self._tree_cache[project_id] = (time.monotonic(), root, files)
+        self._root_doc_ids[project_id] = root_doc_id
         return root, files
 
     def invalidate_tree(self, project_id: str) -> None:
@@ -274,7 +295,7 @@ class OverleafClient:
             try:
                 return archive.read(path)
             except KeyError as exc:
-                raise FileNotFoundError(f"{path!r} was not present in the project archive.") from exc
+                raise RemoteFileNotFoundError(f"{path!r} was not present in the project archive.") from exc
 
     def read_file(self, project_id: str, path: str, full: bool = False) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)
@@ -296,20 +317,19 @@ class OverleafClient:
             with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
                 names = [name for name in archive.namelist() if not name.endswith("/")]
                 if path not in names:
-                    raise FileNotFoundError(f"{path!r} not found. Closest: {names[:8]}")
+                    raise RemoteFileNotFoundError(f"{path!r} not found. Closest: {names[:8]}")
                 raw = archive.read(path)
             try:
                 content = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OverleafError(f"{path!r} is not a UTF-8 text file.") from exc
 
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        self._read_hashes[(project_id, path)] = digest
-        truncated = len(content) > MAX_READ_CHARS
+        truncated = len(content) > MAX_READ_CHARS and not full
+        self._read_hashes[(project_id, path)] = ReadState(content_digest(content), truncated)
         return {
             "path": path,
             "content": content if full else content[:MAX_READ_CHARS],
-            "truncated": truncated and not full,
+            "truncated": truncated,
             "chars": len(content),
             "source": source,
             "warning": (
@@ -362,17 +382,24 @@ class OverleafClient:
         path = path.lstrip("/")
         previous = self._read_hashes.get((project_id, path))
         if previous and not force:
+            if previous.truncated:
+                raise WriteConflictError(
+                    f"{path!r} was only read in part (the first {MAX_READ_CHARS} "
+                    "characters), so writing it back would silently drop the rest. "
+                    "Use edit_file for a targeted change, read it again with "
+                    "full=True, or pass force=True to replace the whole file."
+                )
             try:
                 current = self.read_file(project_id, path, full=True)
-            except FileNotFoundError as exc:
+            except RemoteFileNotFoundError as exc:
                 raise WriteConflictError(
                     f"{path!r} was deleted on Overleaf since the last read. "
                     "Pass force=True to recreate it."
                 ) from exc
-            current_hash = hashlib.sha256(current["content"].encode("utf-8")).hexdigest()
+            current_hash = content_digest(current["content"])
             # read_file overwrites the stored hash; restore the original guard.
             self._read_hashes[(project_id, path)] = previous
-            if current_hash != previous:
+            if current_hash != previous.digest:
                 raise WriteConflictError(
                     f"{path!r} changed on Overleaf since the last read. "
                     "Read it again, or pass force=True to overwrite."
@@ -383,6 +410,13 @@ class OverleafClient:
         *dir_parts, filename = path.split("/")
         folder_id = self._find_folder_id(root, dir_parts, project_id)
         backup = self._zip_file_bytes(project_id, path) if existing and existing.get("id") else None
+        root_doc_id = self._root_doc_ids.get(project_id)
+        was_root_doc = bool(
+            existing
+            and existing.get("id")
+            and root_doc_id
+            and str(existing["id"]) == str(root_doc_id)
+        )
         if existing and existing.get("id"):
             self._delete_entity(project_id, existing["type"], str(existing["id"]))
 
@@ -394,7 +428,7 @@ class OverleafClient:
             if backup is None:
                 raise
             try:
-                self._upload_bytes(
+                restored = self._upload_bytes(
                     project_id, folder_id, filename, backup, "application/octet-stream"
                 )
             except Exception as restore_exc:
@@ -402,14 +436,56 @@ class OverleafClient:
                     f"Upload of {path!r} failed and restoring the original also failed: "
                     f"{restore_exc}"
                 ) from upload_exc
+            if was_root_doc:
+                self._point_root_doc_at(project_id, restored)
             raise OverleafError(
                 f"Upload of {path!r} failed; the original file was restored."
             ) from upload_exc
 
+        warning = self._point_root_doc_at(project_id, payload) if was_root_doc else None
         self.invalidate_tree(project_id)
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        self._read_hashes[(project_id, path)] = digest
-        return {"path": path, "bytes": len(content.encode("utf-8")), "entity": payload}
+        self._read_hashes[(project_id, path)] = ReadState(content_digest(content), False)
+        return {
+            "path": path,
+            "bytes": len(content.encode("utf-8")),
+            "entity": payload,
+            "warning": warning,
+        }
+
+    def _point_root_doc_at(self, project_id: str, uploaded: dict[str, Any]) -> str | None:
+        """Re-point the project's main document at a freshly uploaded entity.
+
+        Replacing a file means deleting it and uploading a new one under a new id,
+        which leaves the project with no main document. Overleaf then guesses which
+        `.tex` to compile, so a multi-file project silently compiles the wrong one.
+        Returns a warning to surface to the caller, or None on success.
+        """
+        entity_id = uploaded.get("entity_id")
+        if not entity_id:
+            return (
+                "This file was the project's main document and Overleaf did not "
+                "return a new id for it, so that setting could not be restored. "
+                "Set the main document in Overleaf before compiling."
+            )
+        response = self._request(
+            "POST",
+            f"/project/{project_id}/settings",
+            json={"rootDocId": str(entity_id)},
+            headers=self._mutating_headers(),
+        )
+        if response.status_code not in (200, 204):
+            logger.warning(
+                "Could not restore main document for %s: HTTP %s",
+                project_id,
+                response.status_code,
+            )
+            return (
+                "This file was the project's main document and restoring that "
+                f"setting failed (HTTP {response.status_code}). Set the main document "
+                "in Overleaf, or compiles may use the wrong file."
+            )
+        self._root_doc_ids[project_id] = str(entity_id)
+        return None
 
     def _upload_bytes(
         self,
@@ -449,9 +525,17 @@ class OverleafClient:
         """Replace an exact substring and upload the whole file."""
         project_id = self.resolve_project_id(project_id)
         path = path.lstrip("/")
+        previous = self._read_hashes.get((project_id, path))
         current = self.read_file(project_id, path, full=True)
+        if previous and not force and content_digest(current["content"]) != previous.digest:
+            raise WriteConflictError(
+                f"{path!r} changed on Overleaf since the last read. "
+                "Read it again, or pass force=True to edit it anyway."
+            )
         updated, count = replace_exactly(current["content"], old, new, replace_all=replace_all)
-        written = self.write_file(project_id, path, updated, force=force)
+        # The read above already served as the conflict check and saw the whole
+        # file, so write_file re-reading would only compare it against itself.
+        written = self.write_file(project_id, path, updated, force=True)
         return {
             "path": path,
             "replacements": count,

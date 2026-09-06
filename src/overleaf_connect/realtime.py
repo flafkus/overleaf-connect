@@ -10,7 +10,7 @@ import requests
 import websocket
 
 from .errors import RealtimeError
-from .parse import root_folder_from_join
+from .parse import root_doc_id_from_join, root_folder_from_join
 
 logger = logging.getLogger("overleaf_connect")
 
@@ -69,25 +69,30 @@ def split_xhr_payload(data: str) -> list[str]:
     return frames
 
 
-def _root_from_frames(frames: list[str]) -> dict[str, Any] | None:
+def _joined(payload: Any) -> tuple[dict[str, Any], str | None]:
+    """The root folder plus the main-document id from one joinProject payload."""
+    return root_folder_from_join(payload), root_doc_id_from_join(payload)
+
+
+def _join_from_frames(frames: list[str]) -> tuple[dict[str, Any], str | None] | None:
     for raw in frames:
         event = _decode_event(raw)
         if event is None:
             if "rootFolder" in raw:
                 try:
-                    return root_folder_from_join(json.loads(raw.split(":", 3)[-1]))
+                    return _joined(json.loads(raw.split(":", 3)[-1]))
                 except Exception:
                     continue
             continue
         name, args = event
         if name in {"joinProjectResponse", "joinProject"} and args:
             try:
-                return root_folder_from_join(args[0] if len(args) == 1 else args)
+                return _joined(args[0] if len(args) == 1 else args)
             except Exception:
                 continue
         if "rootFolder" in raw:
             try:
-                return root_folder_from_join(args[0] if args else json.loads(raw.split(":", 3)[-1]))
+                return _joined(args[0] if args else json.loads(raw.split(":", 3)[-1]))
             except Exception:
                 continue
     return None
@@ -107,7 +112,9 @@ def _handshake(session: requests.Session, base: str, project_id: str) -> str:
     return sid
 
 
-def _join_via_websocket(session: requests.Session, base: str, project_id: str, sid: str) -> dict[str, Any]:
+def _join_via_websocket(
+    session: requests.Session, base: str, project_id: str, sid: str
+) -> tuple[dict[str, Any], str | None]:
     parsed = urlparse(base)
     params = {"t": int(time.time() * 1000), "projectId": project_id}
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
@@ -133,9 +140,9 @@ def _join_via_websocket(session: requests.Session, base: str, project_id: str, s
             if raw.startswith("1::") and not emitted_join:
                 ws.send(_JOIN_EVENT.format(project_id=project_id))
                 emitted_join = True
-            root = _root_from_frames([raw])
-            if root is not None:
-                return root
+            joined = _join_from_frames([raw])
+            if joined is not None:
+                return joined
         raise RealtimeError("Timed out waiting for joinProjectResponse.")
     finally:
         try:
@@ -144,7 +151,9 @@ def _join_via_websocket(session: requests.Session, base: str, project_id: str, s
             pass
 
 
-def _join_via_xhr(session: requests.Session, base: str, project_id: str, sid: str) -> dict[str, Any]:
+def _join_via_xhr(
+    session: requests.Session, base: str, project_id: str, sid: str
+) -> tuple[dict[str, Any], str | None]:
     """HTTP long-poll fallback when the websocket upgrade is blocked (502)."""
     deadline = time.monotonic() + _JOIN_TIMEOUT_S
     emitted_join = False
@@ -157,9 +166,9 @@ def _join_via_xhr(session: requests.Session, base: str, project_id: str, sid: st
         if poll.status_code != 200:
             raise RealtimeError(f"xhr-polling failed: HTTP {poll.status_code}")
         frames = split_xhr_payload(poll.text)
-        root = _root_from_frames(frames)
-        if root is not None:
-            return root
+        joined = _join_from_frames(frames)
+        if joined is not None:
+            return joined
         if any(frame.startswith("1::") for frame in frames) and not emitted_join:
             posted = session.post(
                 f"{base}/socket.io/1/xhr-polling/{sid}",
@@ -173,8 +182,14 @@ def _join_via_xhr(session: requests.Session, base: str, project_id: str, sid: st
     raise RealtimeError("Timed out waiting for joinProjectResponse over xhr-polling.")
 
 
-def join_project_tree(session: requests.Session, base_url: str, project_id: str) -> dict[str, Any]:
+def join_project_tree(
+    session: requests.Session, base_url: str, project_id: str
+) -> tuple[dict[str, Any], str | None]:
     """Join Overleaf's legacy Socket.IO channel and return the root folder.
+
+    Returns the root folder and the project's main-document id (`rootDoc_id`),
+    which write_file needs so replacing the main document does not leave the
+    project without one.
 
     Overleaf still speaks Socket.IO 0.9 here. Folder ids from this tree are
     required for uploads. Websocket is tried first; Google's frontend often

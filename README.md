@@ -73,13 +73,14 @@ OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root (default ./ou
 | `create_project` | blank project |
 | `duplicate_project` | clone an existing project |
 | `list_files` | paths in a project |
-| `read_file` | text contents of a file |
+| `read_file` | text contents of a file (`full=true` for files over 100k chars) |
 | `write_file` | whole-file create/replace |
 | `edit_file` | exact old/new string replace in a file |
 | `compile_project` | Overleaf compile -> cached `output.pdf` + parsed errors |
 | `download_pdf` | compile and copy the PDF under `OVERLEAF_OUTPUT_DIR` |
 | `trash_project` | move a project to Overleaf trash |
 
-Writes replace the whole file. Don't edit a file while someone is typing in it
-in the browser.
+Writes replace the whole file, so `write_file` refuses to write back a file that
+was only read in part - read it again with `full=true`, or use `edit_file`.
+Don't edit a file while someone is typing in it in the browser.
 

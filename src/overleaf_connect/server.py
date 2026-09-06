@@ -133,10 +133,25 @@ def list_files(
 def read_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
+    full: Annotated[
+        bool,
+        Field(
+            description=(
+                "Return the whole file instead of the first 100000 characters. "
+                "Needed before write_file can replace a large file; prefer edit_file "
+                "for a targeted change."
+            )
+        ),
+    ] = False,
 ) -> dict[str, Any]:
-    """Read a text file from an Overleaf project. Large files are truncated."""
+    """Read a text file from an Overleaf project.
+
+    Files over 100000 characters are truncated unless full=True, and the response
+    sets truncated=true. write_file refuses to replace a file that was only read
+    in part, because the unseen tail would be lost.
+    """
     try:
-        data = _get_client().read_file(project, path)
+        data = _get_client().read_file(project, path, full=full)
         return {"ok": True, **data}
     except Exception as exc:
         return _fail(exc)
@@ -158,7 +173,8 @@ def write_file(
 ) -> dict[str, Any]:
     """Create or replace a text file. Missing folders are created.
 
-    Refuses to overwrite a file that changed since the last read_file unless force=True.
+    Refuses to overwrite a file that changed since the last read_file, or that was
+    only read in part, unless force=True.
     """
     try:
         data = _get_client().write_file(project, path, content, force=force)

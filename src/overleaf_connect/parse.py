@@ -151,13 +151,29 @@ def flatten_folder(folder: dict[str, Any], prefix: str = "") -> list[dict[str, A
     return rows
 
 
-def root_folder_from_join(payload: Any) -> dict[str, Any]:
+def project_from_join(payload: Any) -> dict[str, Any]:
+    """Unwrap a joinProject payload down to the project object."""
     if isinstance(payload, list) and payload:
         payload = payload[0]
     if not isinstance(payload, dict):
         raise OverleafError("Unexpected joinProject payload.")
     if isinstance(payload.get("project"), dict):
         payload = payload["project"]
+    return payload
+
+
+def root_doc_id_from_join(payload: Any) -> str | None:
+    """The id of the project's main document, if the payload carried one."""
+    try:
+        project = project_from_join(payload)
+    except OverleafError:
+        return None
+    value = project.get("rootDoc_id")
+    return str(value) if value else None
+
+
+def root_folder_from_join(payload: Any) -> dict[str, Any]:
+    payload = project_from_join(payload)
     root = payload.get("rootFolder", payload)
     if isinstance(root, list):
         if not root:
