@@ -105,9 +105,9 @@ class OverleafClient:
     def _raise_if_logged_out(self, response: requests.Response) -> None:
         if response.status_code in (401, 403) or "/login" in response.url:
             raise AuthenticationError(
-                "Overleaf session is missing or expired. Delete the session "
-                "file if one exists, then paste a fresh overleaf_session2 "
-                "cookie into OVERLEAF_SESSION."
+                "Overleaf session is missing or expired. Paste a fresh cookie "
+                "into OVERLEAF_SESSION (a new value re-seeds automatically), or "
+                "delete the session file and paste one."
             )
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:

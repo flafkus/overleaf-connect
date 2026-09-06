@@ -1,65 +1,85 @@
 # overleaf-connect
 
-MCP server that talks to Overleaf the way the browser does. Works on a **free** account: no Git integration.
+An MCP server to have agents use Overleaf for free.
 
-Create or duplicate projects, read and write `.tex` files, and compile to a local PDF.
+Once it's connected, an agent can:
 
-## Setup
+- create or duplicate projects
+- list, read, write, and edit `.tex` files
+- compile a project and pull the PDF back locally
+
+## Installation
+
+If you dont have `uv` installed, [install it](https://docs.astral.sh/uv/getting-started/installation/).
+
+It needs your Overleaf session cookie to do anything, so grab that first:
+
+1. Sign in at [overleaf.com](https://www.overleaf.com/project).
+2. Open DevTools -> **Network**, reload the project list, click any `overleaf.com` request, and copy the full `Cookie` **request header**.
+
+Copy over this for the `OVERLEAF_SESSION` environment variable in the MCP server.
+
+### Claude Code
 
 ```bash
-uv sync
+claude mcp add overleaf -e OVERLEAF_SESSION="overleaf_session2=s%3A...; GCLB=..." -- uvx overleaf-connect
 ```
 
-Do **not** put a cookie in yet. The server starts without one; `status` will tell you it is missing.
+### Claude Desktop
 
-When you are asked for the cookie:
+Open **Settings -> Developer -> Edit Config** and add an `overleaf` entry under `mcpServers` (keep any servers you already have):
 
-1. Sign in at [overleaf.com](https://www.overleaf.com/project)
-2. DevTools → Network → reload the project list → click any `overleaf.com` request → copy the full `Cookie` request header
-3. Put that whole string in a gitignored `.env`:
-
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "uvx",
+      "args": ["overleaf-connect"],
+      "env": {
+        "OVERLEAF_SESSION": "overleaf_session2=s%3A...; GCLB=..."
+      }
+    }
+  }
+}
 ```
-OVERLEAF_SESSION=overleaf_session2=s%3A....; GCLB=....
-```
 
-A bare `overleaf_session2` value (`s%3A....`) still works.
+Afterwards, restart Claude Desktop to reload the MCP servers and get Overleaf connected.
 
-After the first successful request, Overleaf rolls that cookie and the server saves it to `%LOCALAPPDATA%\\overleaf-connect\\session.json` (or `~/.overleaf-connect/session.json`). Later starts use the saved value, so you only paste again if you stop using it for about five days.
+## Authentication
 
-To force a new paste: delete `session.json`, put a fresh value in `.env`, then restart Cursor.
+Overleaf issues a fresh cookie on every request. After the first success the
+server saves the rotating value to:
 
-An `OVERLEAF_SESSION` set directly in the process environment takes precedence
-over both `.env` and the saved session. Use `.env` instead of a permanent
-process setting if you want saved cookie rotation to carry across restarts.
-Other optional locations:
+- Windows: `%LOCALAPPDATA%\overleaf-connect\session.json`
+- macOS / Linux: `~/.overleaf-connect/session.json`
+
+The `OVERLEAF_SESSION` environment variable is treated as a seed - the server will automatically refresh the session whenever requests are done to Overleaf, and store it. You only need to change it in the future if the cookie has expired from not using it.
+
+### Optional environment variables
 
 ```text
-OVERLEAF_HOME_DIR=...      # directory containing session.json
-OVERLEAF_SESSION_FILE=...  # exact session file path
-OVERLEAF_CACHE_DIR=...     # compiled PDF cache
-OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
+OVERLEAF_HOME_DIR=...      # directory that holds session.json
+OVERLEAF_SESSION_FILE=...  # exact session.json path
+OVERLEAF_CACHE_DIR=...     # compiled-PDF cache
+OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root (default ./output)
 ```
-
-## Cursor
-
-`.cursor/mcp.json` is already wired. After the cookie is in `.env`, restart Cursor and ask it to call `status`.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `status` | Is the session cookie valid? |
-| `list_projects` | id, name, last updated; owner email is opt-in |
+| `status` | check if session cookie works |
+| `list_projects` | id, name, last updated |
 | `create_project` | blank project |
 | `duplicate_project` | clone an existing project |
 | `list_files` | paths in a project |
-| `read_file` | text contents |
+| `read_file` | text contents of a file |
 | `write_file` | whole-file create/replace |
-| `edit_file` | exact old/new replace in a file |
-| `compile_project` | Overleaf compile → cache `output.pdf` + parsed errors |
-| `download_pdf` | compile and copy under `OVERLEAF_OUTPUT_DIR` (default `./output`) |
+| `edit_file` | exact old/new string replace in a file |
+| `compile_project` | Overleaf compile -> cached `output.pdf` + parsed errors |
+| `download_pdf` | compile and copy the PDF under `OVERLEAF_OUTPUT_DIR` |
 | `trash_project` | move a project to Overleaf trash |
 
-Writes replace the whole file. Do not edit a file while someone is typing in it in the browser.
+Writes replace the whole file. Don't edit a file while someone is typing in it
+in the browser.
 
-The session cookie is equivalent to being logged in. Keep `.env` and `session.json` off git.

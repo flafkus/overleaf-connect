@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from overleaf_connect import auth
 from overleaf_connect.auth import (
     load_session_file,
     parse_cookie_header,
@@ -24,6 +25,12 @@ class _FakeJar:
         self.cookies = cookies
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a developer's real `.env` out of the resolution under test."""
+    monkeypatch.setattr(auth, "dotenv_raw", lambda: "")
+
+
 def test_parse_full_cookie_header() -> None:
     cookies = parse_cookie_header("overleaf_session2=s%3Aabc; GCLB=xyz")
     assert cookies["overleaf_session2"] == "s%3Aabc"
@@ -35,13 +42,14 @@ def test_project_id_shape() -> None:
     assert not looks_like_project_id("My Paper")
 
 
-def test_session_env_parses_full_cookie_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_session_env_parses_full_cookie_header(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "missing.json"))
     monkeypatch.setenv(
         "OVERLEAF_SESSION",
         "overleaf_session2=s%3Aabc; GCLB=xyz; other=ignore",
     )
-    from overleaf_connect import auth
 
     cookies = auth.load_cookies()
     assert cookies["overleaf_session2"] == "s%3Aabc"
@@ -52,61 +60,64 @@ def test_session_env_parses_full_cookie_header(monkeypatch: pytest.MonkeyPatch, 
 def test_missing_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "missing.json"))
-    from overleaf_connect import auth
 
-    monkeypatch.setattr(auth, "dotenv_cookies", lambda: ({}, None))
     with pytest.raises(AuthenticationError):
         auth.load_cookies()
 
 
-def test_session_file_beats_older_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    session_path = tmp_path / "session.json"
-    save_session_file({"overleaf_session2": "from-file"}, path=session_path)
-    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
-    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
-    from overleaf_connect import auth
+def test_new_install_adopts_seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
+    monkeypatch.setenv("OVERLEAF_SESSION", "seed-cookie")
 
-    monkeypatch.setattr(
-        auth,
-        "dotenv_cookies",
-        lambda: ({"overleaf_session2": "from-env"}, session_path.stat().st_mtime - 100),
-    )
-    assert auth.load_cookies()["overleaf_session2"] == "from-file"
+    assert auth.load_cookies()["overleaf_session2"] == "seed-cookie"
 
 
-def test_newer_env_overrides_session_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    session_path = tmp_path / "session.json"
-    save_session_file({"overleaf_session2": "from-file"}, path=session_path)
-    import os
-
-    os.utime(session_path, (1, 1))
-    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
-    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
-    from overleaf_connect import auth
-
-    monkeypatch.setattr(
-        auth,
-        "dotenv_cookies",
-        lambda: ({"overleaf_session2": "from-env"}, 100.0),
-    )
-    assert auth.load_cookies()["overleaf_session2"] == "from-env"
-
-
-def test_process_env_overrides_session_file(
+def test_spent_seed_yields_to_rotated_session_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     session_path = tmp_path / "session.json"
-    save_session_file({"overleaf_session2": "from-file"}, path=session_path)
+    save_session_file(
+        {"overleaf_session2": "rotated"}, path=session_path, seed="seed-cookie"
+    )
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
-    monkeypatch.setenv("OVERLEAF_SESSION", "from-process")
-    from overleaf_connect import auth
+    monkeypatch.setenv("OVERLEAF_SESSION", "seed-cookie")
 
-    assert auth.load_cookies()["overleaf_session2"] == "from-process"
+    assert auth.load_cookies()["overleaf_session2"] == "rotated"
 
 
-def test_persist_session_writes_rolled_cookie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_changed_seed_overrides_session_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "session.json"
+    save_session_file(
+        {"overleaf_session2": "rotated"}, path=session_path, seed="old-seed"
+    )
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
+    monkeypatch.setenv("OVERLEAF_SESSION", "new-seed")
+
+    assert auth.load_cookies()["overleaf_session2"] == "new-seed"
+
+
+def test_unseeded_env_yields_to_existing_session_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_path = tmp_path / "session.json"
+    save_session_file({"overleaf_session2": "rotated"}, path=session_path)
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
+    monkeypatch.setenv("OVERLEAF_SESSION", "config-value")
+
+    # No seed recorded yet: the rotating cookie is assumed fresher than a value
+    # left sitting in the client config. Delete session.json to force it.
+    assert auth.load_cookies()["overleaf_session2"] == "rotated"
+
+
+def test_persist_session_writes_rolled_cookie_and_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session_path = tmp_path / "session.json"
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
+    monkeypatch.setenv("OVERLEAF_SESSION", "seed-cookie")
+
     persist_session(
         _FakeJar(
             [
@@ -116,6 +127,29 @@ def test_persist_session_writes_rolled_cookie(tmp_path: Path, monkeypatch: pytes
             ]
         )
     )
-    cookies, _mtime, expires = load_session_file(session_path)
+
+    cookies, _mtime, expires, seed = load_session_file(session_path)
     assert cookies == {"overleaf_session2": "rolled", "GCLB": "lb"}
     assert expires == 1789062408
+    assert seed == "seed-cookie"
+
+
+def test_seed_roundtrip_then_new_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
+
+    # First start: adopt the pasted cookie.
+    monkeypatch.setenv("OVERLEAF_SESSION", "first-paste")
+    assert auth.load_cookies()["overleaf_session2"] == "first-paste"
+
+    # Server rolls the cookie after a successful request.
+    persist_session(_FakeJar([_FakeCookie("overleaf_session2", "rolled-1")]))
+
+    # Next start with the same config value: the rolled cookie wins.
+    assert auth.load_cookies()["overleaf_session2"] == "rolled-1"
+
+    # A genuinely new pasted value is adopted.
+    monkeypatch.setenv("OVERLEAF_SESSION", "second-paste")
+    assert auth.load_cookies()["overleaf_session2"] == "second-paste"
