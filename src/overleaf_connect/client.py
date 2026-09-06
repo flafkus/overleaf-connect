@@ -73,9 +73,23 @@ def cache_dir(project_id: str) -> Path:
     return path
 
 
+def default_output_dir() -> Path:
+    """A writable per-user folder for downloaded PDFs.
+
+    Falls under the user's Downloads (or Documents) folder rather than the
+    process working directory, which for an MCP server launched by a client is
+    often somewhere unwritable like C:\\Windows\\System32.
+    """
+    home = Path.home()
+    for name in ("Downloads", "Documents"):
+        if (home / name).is_dir():
+            return home / name / "overleaf-connect"
+    return home / "overleaf-connect"
+
+
 def output_dir() -> Path:
     configured = os.environ.get(OUTPUT_DIR_ENV, "").strip()
-    root = Path(configured).expanduser() if configured else Path.cwd() / "output"
+    root = Path(configured).expanduser() if configured else default_output_dir()
     return root.resolve()
 
 

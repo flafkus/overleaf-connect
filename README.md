@@ -61,7 +61,9 @@ The `OVERLEAF_SESSION` environment variable is treated as a seed - the server wi
 OVERLEAF_HOME_DIR=...      # directory that holds session.json
 OVERLEAF_SESSION_FILE=...  # exact session.json path
 OVERLEAF_CACHE_DIR=...     # compiled-PDF cache
-OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root (default ./output)
+OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
+                          # (default: ~/Downloads/overleaf-connect, or
+                          #  ~/Documents/overleaf-connect, else ~/overleaf-connect)
 ```
 
 ## Tools

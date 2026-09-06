@@ -4,11 +4,14 @@ from typing import Any
 
 import pytest
 
+from pathlib import Path
+
 from overleaf_connect.client import (
     MAX_READ_CHARS,
     OverleafClient,
     ReadState,
     content_digest,
+    output_dir,
 )
 from overleaf_connect.errors import OverleafError, WriteConflictError
 
@@ -212,6 +215,20 @@ def test_list_projects_redacts_owner_email_by_default(
 
     assert "owner_email" not in redacted[0]
     assert included[0]["owner_email"] == "owner@example.com"
+
+
+def test_output_dir_defaults_under_the_user_home_not_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.delenv("OVERLEAF_OUTPUT_DIR", raising=False)
+    home = tmp_path / "home"
+    (home / "Downloads").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    resolved = output_dir()
+
+    assert resolved == (home / "Downloads" / "overleaf-connect").resolve()
+    assert Path.cwd() not in resolved.parents
 
 
 def test_download_pdf_rejects_destination_outside_allowed_root(

@@ -243,8 +243,9 @@ def download_pdf(
         str,
         Field(
             description=(
-                "Path relative to OVERLEAF_OUTPUT_DIR (default: ./output), ending in "
-                ".pdf or naming a directory for output.pdf"
+                "Path relative to OVERLEAF_OUTPUT_DIR (default: a per-user "
+                "Downloads/overleaf-connect folder), ending in .pdf or naming a "
+                "directory for output.pdf"
             )
         ),
     ],
