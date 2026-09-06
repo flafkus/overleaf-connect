@@ -1,6 +1,6 @@
 [project]
 name = "overleaf-connect"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server for Overleaf on the free tier: create, edit, and compile projects via a session cookie"
 readme = "README.md"
 requires-python = ">=3.12"
