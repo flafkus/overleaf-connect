@@ -1,6 +1,6 @@
 [project]
 name = "overleaf-connect"
-version = "0.1.1"
+dynamic = ["version"]
 description = "MCP server for Overleaf on the free tier: create, edit, and compile projects via a session cookie"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -20,14 +20,24 @@ overleaf-connect = "overleaf_connect.server:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "src/overleaf_connect/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/overleaf_connect"]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.16.6",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+# BLE001: every MCP tool deliberately converts any failure into a
+# {"ok": false, ...} result instead of letting the server crash.
+# S110/S112: the realtime frame parser intentionally skips frames it cannot decode.
+ignore = ["BLE001", "S110", "S112"]

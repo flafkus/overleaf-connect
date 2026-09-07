@@ -14,7 +14,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .auth import load_cookies, persist_session, session_status
+from .auth import load_cookies, persist_session, session_file
 from .errors import (
     AuthenticationError,
     CompileError,
@@ -49,12 +49,11 @@ class ReadState(NamedTuple):
 
 
 def content_digest(text: str) -> str:
-    """Digest of `text` ignoring differences Overleaf introduces on its own.
+    """SHA-256 of `text` with line endings and trailing newlines normalised.
 
-    Uploaded docs come back split into lines and rejoined with newlines, so a file
-    written with CRLF or without a trailing newline is not byte-identical on the
-    next read. Hashing a canonical form keeps that from looking like someone
-    else edited the file.
+    Overleaf re-joins uploaded docs with `\\n`, so a CRLF file is not byte-identical
+    on the next read; comparing the canonical form keeps that from looking like an
+    outside edit.
     """
     canonical = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -76,9 +75,8 @@ def cache_dir(project_id: str) -> Path:
 def default_output_dir() -> Path:
     """A writable per-user folder for downloaded PDFs.
 
-    Falls under the user's Downloads (or Documents) folder rather than the
-    process working directory, which for an MCP server launched by a client is
-    often somewhere unwritable like C:\\Windows\\System32.
+    Under Downloads (or Documents), not the process working directory, which for
+    a client-launched MCP server is often unwritable (e.g. C:\\Windows\\System32).
     """
     home = Path.home()
     for name in ("Downloads", "Documents"):
@@ -159,7 +157,6 @@ class OverleafClient:
         csrf = self.ensure_csrf()
         return {
             "X-CSRF-TOKEN": csrf,
-            "x-csrf-token": csrf,
             "Referer": f"{self.base_url}/project",
         }
 
@@ -186,27 +183,19 @@ class OverleafClient:
             "ok": True,
             "project_count": len(projects),
             "base_url": self.base_url,
-            **session_status(),
+            "session_file": str(session_file()),
         }
 
     def list_projects(
         self,
         include_archived: bool = False,
         include_trashed: bool = False,
-        include_owner_email: bool = False,
     ) -> list[dict[str, Any]]:
-        projects = extract_projects(self.fetch_dashboard())
-        filtered = [
+        return [
             project
-            for project in projects
+            for project in extract_projects(self.fetch_dashboard())
             if (include_archived or not project["archived"])
             and (include_trashed or not project["trashed"])
-        ]
-        if include_owner_email:
-            return filtered
-        return [
-            {key: value for key, value in project.items() if key != "owner_email"}
-            for project in filtered
         ]
 
     def resolve_project_id(self, name_or_id: str) -> str:
@@ -309,7 +298,10 @@ class OverleafClient:
             try:
                 return archive.read(path)
             except KeyError as exc:
-                raise RemoteFileNotFoundError(f"{path!r} was not present in the project archive.") from exc
+                names = [name for name in archive.namelist() if not name.endswith("/")]
+                raise RemoteFileNotFoundError(
+                    f"{path!r} was not found in the project archive. Closest: {names[:8]}"
+                ) from exc
 
     def read_file(self, project_id: str, path: str, full: bool = False) -> dict[str, Any]:
         project_id = self.resolve_project_id(project_id)
@@ -328,13 +320,8 @@ class OverleafClient:
 
         if content is None:
             source = "zip"
-            with zipfile.ZipFile(io.BytesIO(self._zip_bytes(project_id))) as archive:
-                names = [name for name in archive.namelist() if not name.endswith("/")]
-                if path not in names:
-                    raise RemoteFileNotFoundError(f"{path!r} not found. Closest: {names[:8]}")
-                raw = archive.read(path)
             try:
-                content = raw.decode("utf-8")
+                content = self._zip_file_bytes(project_id, path).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise OverleafError(f"{path!r} is not a UTF-8 text file.") from exc
 

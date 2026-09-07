@@ -53,7 +53,7 @@ def test_session_env_parses_full_cookie_header(
 
     cookies = auth.load_cookies()
     assert cookies["overleaf_session2"] == "s%3Aabc"
-    assert cookies["GCLB"] == "xyz"
+    assert "GCLB" not in cookies
     assert "other" not in cookies
 
 
@@ -128,9 +128,8 @@ def test_persist_session_writes_rolled_cookie_and_seed(
         )
     )
 
-    cookies, _mtime, expires, seed = load_session_file(session_path)
-    assert cookies == {"overleaf_session2": "rolled", "GCLB": "lb"}
-    assert expires == 1789062408
+    cookies, seed = load_session_file(session_path)
+    assert cookies == {"overleaf_session2": "rolled"}
     assert seed == "seed-cookie"
 
 

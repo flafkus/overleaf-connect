@@ -1,10 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
-
-from pathlib import Path
 
 from overleaf_connect.client import (
     MAX_READ_CHARS,
@@ -14,7 +13,6 @@ from overleaf_connect.client import (
     output_dir,
 )
 from overleaf_connect.errors import OverleafError, WriteConflictError
-
 
 PROJECT_ID = "64b7a81751e4d5f6a88f3980"
 
@@ -192,7 +190,7 @@ def test_client_retries_only_idempotent_http_methods() -> None:
     assert "POST" not in retry.allowed_methods
 
 
-def test_list_projects_redacts_owner_email_by_default(
+def test_list_projects_includes_owner_email(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _client()
@@ -210,11 +208,7 @@ def test_list_projects_redacts_owner_email_by_default(
         ],
     )
 
-    redacted = client.list_projects()
-    included = client.list_projects(include_owner_email=True)
-
-    assert "owner_email" not in redacted[0]
-    assert included[0]["owner_email"] == "owner@example.com"
+    assert client.list_projects()[0]["owner_email"] == "owner@example.com"
 
 
 def test_output_dir_defaults_under_the_user_home_not_cwd(
@@ -431,7 +425,7 @@ def _write_fixture(
     monkeypatch.setattr(client, "_find_folder_id", lambda *args: "root")
     monkeypatch.setattr(client, "_zip_file_bytes", lambda *args: b"original")
     monkeypatch.setattr(client, "_delete_entity", lambda *args: None)
-    monkeypatch.setattr(client, "_mutating_headers", lambda: {})
+    monkeypatch.setattr(client, "_mutating_headers", dict)
     client._root_doc_ids[PROJECT_ID] = root_doc_id
 
     def fake_request(method: str, path: str, **kwargs: Any) -> _SettingsResponse:

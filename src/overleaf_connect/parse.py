@@ -133,7 +133,6 @@ def flatten_folder(folder: dict[str, Any], prefix: str = "") -> list[dict[str, A
                 "path": f"{prefix}{name}",
                 "id": file_ref.get("_id"),
                 "type": "file",
-                "hash": file_ref.get("hash"),
             }
         )
     for sub in folder.get("folders") or []:

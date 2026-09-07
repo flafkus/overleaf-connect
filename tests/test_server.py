@@ -33,10 +33,7 @@ class _ListFilesClient:
 
 class _ListProjectsClient:
     def list_projects(self, **kwargs: Any) -> list[dict[str, Any]]:
-        result = [{"id": "project-id", "name": "Paper"}]
-        if kwargs["include_owner_email"]:
-            result[0]["owner_email"] = "owner@example.com"
-        return result
+        return [{"id": "project-id", "name": "Paper", "owner_email": "owner@example.com"}]
 
 
 @pytest.mark.parametrize(
@@ -65,14 +62,13 @@ def test_list_files_preserves_source_and_warning(monkeypatch: pytest.MonkeyPatch
     assert result["warning"] == "Realtime metadata unavailable."
 
 
-def test_list_projects_owner_email_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_list_projects_returns_projects_with_owner_email(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_get_client", lambda: _ListProjectsClient())
 
-    redacted = server.list_projects()
-    included = server.list_projects(include_owner_email=True)
+    result = server.list_projects()
 
-    assert "owner_email" not in redacted["projects"][0]
-    assert included["projects"][0]["owner_email"] == "owner@example.com"
+    assert result["ok"] is True
+    assert result["projects"][0]["owner_email"] == "owner@example.com"
 
 
 def test_get_client_reloads_changed_credentials(monkeypatch: pytest.MonkeyPatch) -> None:

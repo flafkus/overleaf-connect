@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import functools
 import logging
 import sys
+from collections.abc import Callable
 from threading import Lock
 from typing import Annotated, Any
 
@@ -9,11 +11,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .auth import cookies_from_jar, load_cookies
+from .auth import load_cookies
 from .client import OverleafClient
 from .errors import AuthenticationError
 
-logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger("overleaf_connect")
 
 mcp = MCPServer(
@@ -36,12 +37,8 @@ def _get_client() -> OverleafClient:
     cookies = load_cookies()
     with _client_lock:
         if _client is not None and cookies != _client_source_cookies:
-            current, _expires = cookies_from_jar(_client.session)
-            if all(current.get(name) == value for name, value in cookies.items()):
-                _client_source_cookies = cookies.copy()
-            else:
-                _client.close()
-                _client = None
+            _client.close()
+            _client = None
         if _client is None:
             _client = OverleafClient(cookies)
             _client_source_cookies = cookies.copy()
@@ -52,36 +49,40 @@ def _fail(exc: Exception) -> dict[str, Any]:
     return {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
 
 
+def _tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Report any uncaught exception from a tool body as a `_fail` result."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            return _fail(exc)
+
+    return wrapper
+
+
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+@_tool
 def status() -> dict[str, Any]:
     """Check whether OVERLEAF_SESSION is set and still a valid Overleaf login."""
-    try:
-        result = _get_client().status()
-        result.setdefault("ok", True)
-        return result
-    except Exception as exc:
-        return _fail(exc)
+    result = _get_client().status()
+    result.setdefault("ok", True)
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+@_tool
 def list_projects(
     include_archived: Annotated[bool, Field(description="Include archived projects")] = False,
     include_trashed: Annotated[bool, Field(description="Include trashed projects")] = False,
-    include_owner_email: Annotated[
-        bool,
-        Field(description="Include project owner email addresses in the response"),
-    ] = False,
 ) -> dict[str, Any]:
-    """List Overleaf projects (id, name, last updated)."""
-    try:
-        projects = _get_client().list_projects(
-            include_archived=include_archived,
-            include_trashed=include_trashed,
-            include_owner_email=include_owner_email,
-        )
-        return {"ok": True, "projects": projects}
-    except Exception as exc:
-        return _fail(exc)
+    """List Overleaf projects (id, name, owner email, last updated)."""
+    projects = _get_client().list_projects(
+        include_archived=include_archived,
+        include_trashed=include_trashed,
+    )
+    return {"ok": True, "projects": projects}
 
 
 @mcp.tool(
@@ -89,15 +90,12 @@ def list_projects(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def create_project(
     name: Annotated[str, Field(description="Name of the new blank project")],
 ) -> dict[str, Any]:
     """Create a new blank Overleaf project. Returns id and editor URL."""
-    try:
-        created = _get_client().create_project(name)
-        return {"ok": True, **created}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().create_project(name)}
 
 
 @mcp.tool(
@@ -105,31 +103,26 @@ def create_project(
         read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def duplicate_project(
     project: Annotated[str, Field(description="Source project id (24-char hex) or exact name")],
     name: Annotated[str, Field(description="Name for the copied project")],
 ) -> dict[str, Any]:
     """Duplicate an Overleaf project. Returns the new id and editor URL."""
-    try:
-        copied = _get_client().duplicate_project(project, name)
-        return {"ok": True, **copied}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().duplicate_project(project, name)}
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+@_tool
 def list_files(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:
     """List file and folder paths in an Overleaf project."""
-    try:
-        data = _get_client().list_files(project)
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().list_files(project)}
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+@_tool
 def read_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
@@ -150,11 +143,7 @@ def read_file(
     sets truncated=true. write_file refuses to replace a file that was only read
     in part, because the unseen tail would be lost.
     """
-    try:
-        data = _get_client().read_file(project, path, full=full)
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().read_file(project, path, full=full)}
 
 
 @mcp.tool(
@@ -162,6 +151,7 @@ def read_file(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def write_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. sections/intro.tex")],
@@ -176,11 +166,7 @@ def write_file(
     Refuses to overwrite a file that changed since the last read_file, or that was
     only read in part, unless force=True.
     """
-    try:
-        data = _get_client().write_file(project, path, content, force=force)
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().write_file(project, path, content, force=force)}
 
 
 @mcp.tool(
@@ -188,6 +174,7 @@ def write_file(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def edit_file(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     path: Annotated[str, Field(description="Path inside the project, e.g. main.tex")],
@@ -207,13 +194,10 @@ def edit_file(
     Fails if old is missing, or if it appears more than once and replace_all is false.
     Prefer this over write_file for a paragraph or sentence change.
     """
-    try:
-        data = _get_client().edit_file(
-            project, path, old, new, replace_all=replace_all, force=force
-        )
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {
+        "ok": True,
+        **_get_client().edit_file(project, path, old, new, replace_all=replace_all, force=force),
+    }
 
 
 @mcp.tool(
@@ -221,15 +205,12 @@ def edit_file(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def trash_project(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:
     """Move an Overleaf project to trash. Recoverable from the Overleaf dashboard."""
-    try:
-        data = _get_client().trash_project(project)
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().trash_project(project)}
 
 
 @mcp.tool(
@@ -237,6 +218,7 @@ def trash_project(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
     )
 )
+@_tool
 def download_pdf(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
     dest: Annotated[
@@ -254,11 +236,7 @@ def download_pdf(
 
     If dest ends with .pdf it is the file path; otherwise dest is treated as a directory.
     """
-    try:
-        data = _get_client().download_pdf(project, dest)
-        return {"ok": True, **data}
-    except Exception as exc:
-        return _fail(exc)
+    return {"ok": True, **_get_client().download_pdf(project, dest)}
 
 
 @mcp.tool(
@@ -266,6 +244,7 @@ def download_pdf(
         read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
     )
 )
+@_tool
 def compile_project(
     project: Annotated[str, Field(description="Project id (24-char hex) or exact name")],
 ) -> dict[str, Any]:
@@ -273,14 +252,12 @@ def compile_project(
 
     Returns status, local pdf_path on success, and parsed LaTeX errors.
     """
-    try:
-        data = _get_client().compile(project)
-        return {"ok": data.get("status") == "success", **data}
-    except Exception as exc:
-        return _fail(exc)
+    data = _get_client().compile(project)
+    return {"ok": data.get("status") == "success", **data}
 
 
 def main() -> None:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
     try:
         load_cookies()
     except AuthenticationError as exc:

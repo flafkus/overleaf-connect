@@ -58,8 +58,7 @@ The `OVERLEAF_SESSION` environment variable is treated as a seed - the server wi
 ### Optional environment variables
 
 ```text
-OVERLEAF_HOME_DIR=...      # directory that holds session.json
-OVERLEAF_SESSION_FILE=...  # exact session.json path
+OVERLEAF_SESSION_FILE=...  # where the rotating session cookie is cached
 OVERLEAF_CACHE_DIR=...     # compiled-PDF cache
 OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
                           # (default: ~/Downloads/overleaf-connect, or
@@ -71,7 +70,7 @@ OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
 | Tool | What it does |
 |---|---|
 | `status` | check if session cookie works |
-| `list_projects` | id, name, last updated |
+| `list_projects` | id, name, owner email, last updated |
 | `create_project` | blank project |
 | `duplicate_project` | clone an existing project |
 | `list_files` | paths in a project |
