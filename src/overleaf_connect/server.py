@@ -1,27 +1,31 @@
 from __future__ import annotations
 
+import argparse
 import functools
 import logging
 import sys
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, Thread
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .auth import load_cookies
+from .auth import configured_raw_session, load_cookies
 from .client import OverleafClient
-from .errors import AuthenticationError
+from .errors import AuthenticationError, LoginError, OverleafError
+from .login import LOGIN_TIMEOUT_S, find_browser
+from .login import login as browser_login
 
 logger = logging.getLogger("overleaf_connect")
 
 mcp = MCPServer(
     "overleaf-connect",
     instructions=(
-        "Free-tier Overleaf tools that use a browser session cookie "
-        "(OVERLEAF_SESSION), not Git. Call status first if anything fails. "
+        "Free-tier Overleaf tools that use a browser session cookie, "
+        "not Git. Call status first if anything fails, and login if the session is "
+        "missing or expired. "
         "compile_project writes a cache PDF; use download_pdf to copy it to a path. "
         "Prefer edit_file for small replacements. trash_project moves a project to trash."
     ),
@@ -30,6 +34,10 @@ mcp = MCPServer(
 _client: OverleafClient | None = None
 _client_source_cookies: dict[str, str] = {}
 _client_lock = Lock()
+
+_login_thread: Thread | None = None
+_login_error: str | None = None
+_login_lock = Lock()
 
 
 def _get_client() -> OverleafClient:
@@ -66,10 +74,59 @@ def _tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
 @_tool
 def status() -> dict[str, Any]:
-    """Check whether OVERLEAF_SESSION is set and still a valid Overleaf login."""
-    result = _get_client().status()
-    result.setdefault("ok", True)
+    """Check whether there is a working Overleaf login, and how a started login is going."""
+    try:
+        result = _get_client().status()
+    except AuthenticationError as exc:
+        result = _fail(exc)
+    if _login_thread is not None and _login_thread.is_alive():
+        result["login"] = "Waiting for the user to sign in in the browser window."
+    elif _login_error:
+        result["login"] = f"The last sign-in failed: {_login_error}"
     return result
+
+
+def _run_login() -> None:
+    global _login_error
+    try:
+        browser_login()
+    except Exception as exc:
+        logger.warning("Browser sign-in failed: %s", exc)
+        _login_error = str(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+    )
+)
+@_tool
+def login() -> dict[str, Any]:
+    """Open a browser window where the user signs in to Overleaf.
+
+    Only needed when status reports a missing or expired session. Returns right away:
+    ask the user to sign in in that window, then call status once they say they are done.
+    """
+    global _login_thread, _login_error
+    if configured_raw_session():
+        raise LoginError(
+            "OVERLEAF_SESSION is set and is used instead of a browser sign-in. Remove it "
+            "from the MCP config (or `.env`) and restart the server, then sign in."
+        )
+    # Clients give up on a tool call long before a person finishes signing in.
+    with _login_lock:
+        if _login_thread is None or not _login_thread.is_alive():
+            find_browser()
+            _login_error = None
+            _login_thread = Thread(target=_run_login, name="overleaf-login", daemon=True)
+            _login_thread.start()
+    return {
+        "ok": True,
+        "message": (
+            "A browser window is opening. Ask the user to sign in to Overleaf there within "
+            f"{LOGIN_TIMEOUT_S / 60:.0f} minutes; it closes by itself. Then call status."
+        ),
+    }
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
@@ -259,8 +316,37 @@ def compile_project(
     return {"ok": data.get("status") == "success", **data}
 
 
+def _login_command() -> int:
+    print("Sign in to Overleaf in the browser window that opens. It closes by itself.")
+    try:
+        result = browser_login()
+    except OverleafError as exc:
+        print(f"Sign-in failed: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Sign-in cancelled.", file=sys.stderr)
+        return 130
+    print(f"Signed in ({result['project_count']} projects). Saved to {result['session_file']}")
+    if configured_raw_session():
+        print(
+            "Note: OVERLEAF_SESSION is set here and is used instead of this sign-in. "
+            "Remove it from your environment or `.env` to use the sign-in.",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="overleaf-connect", description="MCP server for Overleaf. Runs it by default."
+    )
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("login", help="sign in to Overleaf in a browser and save the session")
+    args = parser.parse_args()
+
     logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+    if args.command == "login":
+        sys.exit(_login_command())
     try:
         load_cookies()
     except AuthenticationError as exc:

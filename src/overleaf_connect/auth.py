@@ -26,12 +26,12 @@ def dotenv_raw() -> str:
 
 
 def configured_raw_session() -> str:
-    """The OVERLEAF_SESSION seed: process environment first, then `.env`."""
+    """OVERLEAF_SESSION: process environment first, then `.env`."""
     return os.environ.get(SESSION_ENV, "").strip() or dotenv_raw()
 
 
 def session_file() -> Path:
-    """Path of the cached rotating session; OVERLEAF_SESSION_FILE overrides it."""
+    """Path of the session saved by `login`; OVERLEAF_SESSION_FILE overrides it."""
     override = os.environ.get(SESSION_FILE_ENV, "").strip()
     if override:
         return Path(override)
@@ -57,32 +57,26 @@ def cookies_from_raw(raw: str) -> dict[str, str]:
     return {SESSION_COOKIE: raw}
 
 
-def load_session_file(path: Path | None = None) -> tuple[dict[str, str], str]:
+def load_session_file(path: Path | None = None) -> dict[str, str]:
+    """The cookies saved by `login`, if any."""
     target = path or session_file()
     if not target.exists():
-        return {}, ""
+        return {}
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Could not read session file %s: %s", target, exc)
-        return {}, ""
-    cookies = {SESSION_COOKIE: str(data[SESSION_COOKIE])} if data.get(SESSION_COOKIE) else {}
-    return cookies, str(data.get("seed") or "")
+        return {}
+    return {SESSION_COOKIE: str(data[SESSION_COOKIE])} if data.get(SESSION_COOKIE) else {}
 
 
-def save_session_file(
-    cookies: dict[str, str],
-    path: Path | None = None,
-    seed: str | None = None,
-) -> Path:
+def save_session_file(cookies: dict[str, str], path: Path | None = None) -> Path:
     target = path or session_file()
     target.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {}
     if cookies.get(SESSION_COOKIE):
         payload[SESSION_COOKIE] = cookies[SESSION_COOKIE]
     payload["updated_at"] = datetime.now(UTC).isoformat()
-    if seed:
-        payload["seed"] = seed
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     try:
         target.chmod(stat.S_IRUSR | stat.S_IWUSR)
@@ -104,46 +98,39 @@ def cookies_from_jar(session: Any) -> dict[str, str]:
     return {SESSION_COOKIE: best_value} if best_value else {}
 
 
-def persist_session(session: Any) -> Path | None:
-    """Write the rolled session cookie so the next process starts with it."""
+def persist_session(session: Any) -> None:
+    """Save the session cookie if Overleaf replaced it.
+
+    Overleaf normally keeps the value and only extends its expiry on each request.
+    A session from OVERLEAF_SESSION is never saved: the file belongs to `login`.
+    """
     cookies = cookies_from_jar(session)
-    if SESSION_COOKIE not in cookies:
-        return None
-    seed = configured_raw_session()
-    existing, existing_seed = load_session_file()
-    if existing == cookies and existing_seed == seed:
-        return session_file()
-    path = save_session_file(cookies, seed=seed)
-    logger.info("Persisted rolled Overleaf session to %s", path)
-    return path
+    if not cookies or configured_raw_session() or cookies == load_session_file():
+        return
+    logger.info("Saved the Overleaf session to %s", save_session_file(cookies))
 
 
 def load_cookies() -> dict[str, str]:
-    """Resolve the Overleaf cookies to use for a session.
+    """The Overleaf cookies to use: OVERLEAF_SESSION if set, else the saved login."""
+    cookies = cookies_from_raw(configured_raw_session()) or load_session_file()
+    if not cookies:
+        raise AuthenticationError(
+            "Not signed in to Overleaf. Use the login tool or run "
+            "`uvx overleaf-connect login` to sign in with a browser, or set "
+            "OVERLEAF_SESSION to the `overleaf_session2` cookie of a logged-in browser."
+        )
+    return cookies
 
-    `OVERLEAF_SESSION` (from the process environment or a `.env` file) is a
-    *seed*, not a permanent override. The server adopts it once, then rolls its
-    own copy into `session.json` after every successful request and reads from
-    there on later starts. A seed that still matches the one recorded in
-    `session.json` is spent and is ignored, so the rotating cookie keeps winning
-    even if you leave `OVERLEAF_SESSION` set. Set a new value, or delete
-    `session.json`, to force a re-seed.
-    """
-    raw = configured_raw_session()
-    seed_cookies = cookies_from_raw(raw)
-    file_cookies, recorded_seed = load_session_file()
-    has_file = bool(file_cookies.get(SESSION_COOKIE))
 
-    # Adopt the configured value only when it is demonstrably new: it differs
-    # from a seed we recorded before, or there is no rotating cookie yet.
-    if raw and raw != recorded_seed and (recorded_seed or not has_file):
-        return seed_cookies
-    if has_file:
-        return file_cookies
-    if seed_cookies.get(SESSION_COOKIE):
-        return seed_cookies
-    raise AuthenticationError(
-        "No Overleaf session cookie found. Copy the `Cookie` request header "
-        "(or just the `overleaf_session2` value) from a logged-in browser and "
-        "set it as OVERLEAF_SESSION in your MCP client config or a `.env` file."
+def expired_message() -> str:
+    """What to do about a session Overleaf no longer accepts, depending on its source."""
+    if configured_raw_session():
+        return (
+            "OVERLEAF_SESSION is set, but Overleaf no longer accepts it. Remove it from "
+            "the MCP config (or `.env`) to use the login tool instead, or set it to a "
+            "fresh cookie, then restart the server."
+        )
+    return (
+        "Overleaf session is missing or expired. Use the login tool or run "
+        "`uvx overleaf-connect login` to sign in again."
     )

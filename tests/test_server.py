@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from overleaf_connect import server
+from overleaf_connect import auth, server
 from overleaf_connect.client import ReadState
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the developer's own session out of these tests."""
+    monkeypatch.setattr(auth, "dotenv_raw", lambda: "")
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
 
 
 class _CompileClient:

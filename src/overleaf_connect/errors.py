@@ -6,6 +6,10 @@ class AuthenticationError(OverleafError):
     """Session cookie is missing, invalid, or expired."""
 
 
+class LoginError(OverleafError):
+    """Browser sign-in could not be started or finished."""
+
+
 class PermissionDeniedError(OverleafError):
     """The login works, but Overleaf refused this request."""
 
