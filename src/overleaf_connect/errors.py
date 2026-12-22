@@ -6,6 +6,10 @@ class AuthenticationError(OverleafError):
     """Session cookie is missing, invalid, or expired."""
 
 
+class PermissionDeniedError(OverleafError):
+    """The login works, but Overleaf refused this request."""
+
+
 class ProjectNotFoundError(OverleafError):
     """No project matches the given id or name."""
 

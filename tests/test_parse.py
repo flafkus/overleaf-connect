@@ -3,7 +3,7 @@ from overleaf_connect.parse import (
     extract_csrf,
     extract_projects,
     flatten_folder,
-    parse_latex_errors,
+    parse_latex_log,
     replace_exactly,
     root_doc_id_from_join,
     root_folder_from_join,
@@ -27,14 +27,14 @@ def test_extract_csrf_and_projects() -> None:
 
 def test_parse_file_line_errors() -> None:
     log = "main.tex:15: Undefined control sequence.\n./intro.tex:3: Extra }, or forgotten \\endgroup\n"
-    errors = parse_latex_errors(log)
+    errors, _ = parse_latex_log(log)
     assert errors[0] == {"file": "main.tex", "line": 15, "message": "Undefined control sequence."}
-    assert errors[1]["file"] == "./intro.tex"
+    assert errors[1]["file"] == "intro.tex"
 
 
 def test_parse_bang_errors() -> None:
     log = "! Undefined control sequence.\nl.10 \\badcommand\n"
-    errors = parse_latex_errors(log)
+    errors, _ = parse_latex_log(log)
     assert errors[0]["message"] == "Undefined control sequence."
     assert errors[0]["line"] == 10
 
@@ -134,3 +134,87 @@ def test_root_doc_id_is_none_when_absent_or_unparseable() -> None:
     payload = {"rootFolder": [{"_id": "root1"}]}
     assert root_doc_id_from_join(payload) is None
     assert root_doc_id_from_join("not a payload") is None
+
+
+def test_errors_keep_their_own_file_and_line() -> None:
+    log = r"""(./main.tex (/usr/local/texlive/texmf-dist/tex/latex/base/article.cls
+Document Class: article 2024/06/29 v1.4n Standard LaTeX document class
+(/usr/local/texlive/texmf-dist/tex/latex/base/size10.clo))
+(./sections/intro.tex
+! Missing number, treated as zero.
+<to be read again>
+! Undefined control sequence.
+l.9 \bar
+        (unbalanced
+Overfull \hbox (12.0pt too wide) in paragraph at lines 10--11
+[]\OT1/cmr/m/n/10 text with ) and ) parens
+ []
+
+) [1{/usr/local/pdftex.map}] (./my chapter.tex
+! LaTeX Error: Environment foo undefined.
+
+See the LaTeX manual or LaTeX Companion for explanation.
+Type  H <return>  for immediate help.
+ ...
+
+l.4 \begin{foo}
+
+)
+! Undefined control sequence.
+l.30 \baz
+)"""
+    errors, _ = parse_latex_log(log)
+    assert [(e["file"], e["line"]) for e in errors] == [
+        ("sections/intro.tex", None),
+        ("sections/intro.tex", 9),
+        ("my chapter.tex", 4),
+        ("main.tex", 30),
+    ]
+
+
+def test_missing_package_takes_the_line_of_the_emergency_stop() -> None:
+    log = """(./main.tex
+! LaTeX Error: File `x.sty' not found.
+
+Type X to quit or <RETURN> to proceed,
+or enter new name. (Default extension: sty)
+
+Enter file name:
+! Emergency stop.
+<read *>
+
+l.3 \\usepackage
+               {y}^^M
+"""
+    errors, _ = parse_latex_log(log)
+    assert [(e["file"], e["line"]) for e in errors] == [("main.tex", 3), ("main.tex", 3)]
+
+
+def test_warnings_put_undefined_references_first() -> None:
+    wrapped = "LaTeX Warning: Citation `a-rather-long-citation-key-2024' on page 1 undefined on input line 57."
+    log = "\n".join(
+        [
+            "(./main.tex",
+            "Package hyperref Warning: Token not allowed in a PDF string (Unicode):",
+            "(hyperref)                removing `math shift' on input line 12.",
+            "",
+            wrapped[:79],
+            wrapped[79:],
+            "",
+            wrapped[:79],
+            wrapped[79:],
+            "",
+            "LaTeX Warning: There were undefined references.",
+            "",
+            ")",
+        ]
+    )
+    errors, warnings = parse_latex_log(log)
+    assert errors == []
+    assert [(w["file"], w["line"]) for w in warnings] == [
+        ("main.tex", 57),
+        ("main.tex", None),
+        ("main.tex", 12),
+    ]
+    assert "a-rather-long-citation-key-2024" in warnings[0]["message"]
+    assert "removing `math shift'" in warnings[2]["message"]
