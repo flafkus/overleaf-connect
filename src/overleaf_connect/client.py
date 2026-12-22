@@ -176,9 +176,9 @@ class OverleafClient:
     def _raise_if_logged_out(self, response: requests.Response) -> None:
         if response.status_code == 401 or "/login" in response.url:
             raise AuthenticationError(
-                "Overleaf session is missing or expired. Paste a fresh cookie "
-                "into OVERLEAF_SESSION (a new value re-seeds automatically), or "
-                "delete the session file and paste one."
+                "Overleaf session is missing or expired. Use the login tool or run "
+                "`uvx overleaf-connect login` to sign in again, or set OVERLEAF_SESSION "
+                "to a fresh cookie."
             )
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
@@ -210,7 +210,7 @@ class OverleafClient:
         if path == DASHBOARD_PATH:
             raise AuthenticationError(
                 "Overleaf refused to load the project dashboard (HTTP 403). The session "
-                "cookie may be expired; paste a fresh one into OVERLEAF_SESSION."
+                "may be expired; use the login tool or run `uvx overleaf-connect login`."
             )
         self.fetch_dashboard()
         headers = kwargs.get("headers") or {}

@@ -152,3 +152,17 @@ def test_seed_roundtrip_then_new_paste(
     # A genuinely new pasted value is adopted.
     monkeypatch.setenv("OVERLEAF_SESSION", "second-paste")
     assert auth.load_cookies()["overleaf_session2"] == "second-paste"
+
+
+def test_paste_after_running_without_a_seed_is_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
+
+    # Signed in with a browser, then used by a server with no OVERLEAF_SESSION.
+    save_session_file({"overleaf_session2": "signed-in"})
+    persist_session(_FakeJar([_FakeCookie("overleaf_session2", "rolled")]))
+
+    monkeypatch.setenv("OVERLEAF_SESSION", "later-paste")
+    assert auth.load_cookies()["overleaf_session2"] == "later-paste"

@@ -12,17 +12,21 @@ Once it's connected, an agent can:
 
 If you dont have `uv` installed, [install it](https://docs.astral.sh/uv/getting-started/installation/).
 
-It needs your Overleaf session cookie to do anything, so grab that first:
+Then sign in to Overleaf:
 
-1. Sign in at [overleaf.com](https://www.overleaf.com/project).
-2. Open DevTools -> **Network**, reload the project list, click any `overleaf.com` request, and copy the full `Cookie` **request header**.
+```bash
+uvx overleaf-connect login
+```
 
-Copy over this for the `OVERLEAF_SESSION` environment variable in the MCP server.
+This opens a separate browser window. Sign in there as you normally would, and it
+closes by itself once your session is saved. It needs Chrome, Edge, Brave, or
+Chromium. If you have none of those, or no display, [set the cookie by
+hand](#setting-the-cookie-by-hand).
 
 ### Claude Code
 
 ```bash
-claude mcp add overleaf -e OVERLEAF_SESSION="overleaf_session2=s%3A...; GCLB=..." -- uvx overleaf-connect
+claude mcp add overleaf -- uvx overleaf-connect
 ```
 
 ### Claude Desktop
@@ -34,10 +38,7 @@ Open **Settings -> Developer -> Edit Config** and add an `overleaf` entry under 
   "mcpServers": {
     "overleaf": {
       "command": "uvx",
-      "args": ["overleaf-connect"],
-      "env": {
-        "OVERLEAF_SESSION": "overleaf_session2=s%3A...; GCLB=..."
-      }
+      "args": ["overleaf-connect"]
     }
   }
 }
@@ -47,17 +48,34 @@ Afterwards, restart Claude Desktop to reload the MCP servers and get Overleaf co
 
 ## Authentication
 
-Overleaf issues a fresh cookie on every request. After the first success the
-server saves the rotating value to:
+`login` uses a temporary browser profile, so it never touches your normal browser's
+cookies, and deletes it afterwards. Only the Overleaf session cookie is kept, in:
 
 - Windows: `%LOCALAPPDATA%\overleaf-connect\session.json`
 - macOS / Linux: `~/.overleaf-connect/session.json`
 
-The `OVERLEAF_SESSION` environment variable is treated as a seed - the server will automatically refresh the session whenever requests are done to Overleaf, and store it. You only need to change it in the future if the cookie has expired from not using it.
+The server refreshes that session whenever it talks to Overleaf, so you only need to
+sign in again if it expires from not being used. Run `login` again, or ask your agent
+to: it has a `login` tool that opens the same window. A running server picks up the
+new session without a restart.
+
+### Setting the cookie by hand
+
+1. Sign in at [overleaf.com](https://www.overleaf.com/project).
+2. Open DevTools -> **Application** (**Storage** in Firefox and Safari) -> **Cookies**, and copy the value of `overleaf_session2`.
+3. Set it as the `OVERLEAF_SESSION` environment variable of the MCP server, for example:
+
+```bash
+claude mcp add overleaf -e OVERLEAF_SESSION="s%3A..." -- uvx overleaf-connect
+```
+
+`OVERLEAF_SESSION` is only a starting point: the server adopts it once and then keeps
+its own refreshed copy in `session.json`. Change it only if the session has expired.
 
 ### Optional environment variables
 
 ```text
+OVERLEAF_SESSION=...       # session cookie, if you don't use `login`
 OVERLEAF_SESSION_FILE=...  # where the rotating session cookie is cached
 OVERLEAF_CACHE_DIR=...     # compiled-PDF cache
 OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
@@ -70,6 +88,7 @@ OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
 | Tool | What it does |
 |---|---|
 | `status` | check if session cookie works |
+| `login` | open a browser window to sign in to Overleaf |
 | `list_projects` | id, name, owner email, last updated |
 | `create_project` | blank project |
 | `duplicate_project` | clone an existing project |

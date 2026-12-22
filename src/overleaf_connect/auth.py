@@ -57,17 +57,23 @@ def cookies_from_raw(raw: str) -> dict[str, str]:
     return {SESSION_COOKIE: raw}
 
 
-def load_session_file(path: Path | None = None) -> tuple[dict[str, str], str]:
+def load_session_file(path: Path | None = None) -> tuple[dict[str, str], str | None]:
+    """The cached cookies and the seed they came from.
+
+    The seed is "" when OVERLEAF_SESSION was unset, and None when none was recorded,
+    as after a browser sign-in.
+    """
     target = path or session_file()
     if not target.exists():
-        return {}, ""
+        return {}, None
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Could not read session file %s: %s", target, exc)
-        return {}, ""
+        return {}, None
     cookies = {SESSION_COOKIE: str(data[SESSION_COOKIE])} if data.get(SESSION_COOKIE) else {}
-    return cookies, str(data.get("seed") or "")
+    seed = data.get("seed")
+    return cookies, None if seed is None else str(seed)
 
 
 def save_session_file(
@@ -81,7 +87,7 @@ def save_session_file(
     if cookies.get(SESSION_COOKIE):
         payload[SESSION_COOKIE] = cookies[SESSION_COOKIE]
     payload["updated_at"] = datetime.now(UTC).isoformat()
-    if seed:
+    if seed is not None:
         payload["seed"] = seed
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     try:
@@ -128,6 +134,9 @@ def load_cookies() -> dict[str, str]:
     `session.json` is spent and is ignored, so the rotating cookie keeps winning
     even if you leave `OVERLEAF_SESSION` set. Set a new value, or delete
     `session.json`, to force a re-seed.
+
+    A browser sign-in writes `session.json` directly and records no seed, so it
+    also wins over a value left in `OVERLEAF_SESSION`.
     """
     raw = configured_raw_session()
     seed_cookies = cookies_from_raw(raw)
@@ -136,14 +145,14 @@ def load_cookies() -> dict[str, str]:
 
     # Adopt the configured value only when it is demonstrably new: it differs
     # from a seed we recorded before, or there is no rotating cookie yet.
-    if raw and raw != recorded_seed and (recorded_seed or not has_file):
+    if raw and raw != recorded_seed and (recorded_seed is not None or not has_file):
         return seed_cookies
     if has_file:
         return file_cookies
     if seed_cookies.get(SESSION_COOKIE):
         return seed_cookies
     raise AuthenticationError(
-        "No Overleaf session cookie found. Copy the `Cookie` request header "
-        "(or just the `overleaf_session2` value) from a logged-in browser and "
-        "set it as OVERLEAF_SESSION in your MCP client config or a `.env` file."
+        "Not signed in to Overleaf. Use the login tool or run "
+        "`uvx overleaf-connect login` to sign in with a browser, or set "
+        "OVERLEAF_SESSION to the `overleaf_session2` cookie of a logged-in browser."
     )

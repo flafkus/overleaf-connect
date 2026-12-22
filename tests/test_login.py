@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from threading import Event
+from typing import Any, Self
+
+import pytest
+
+from overleaf_connect import auth, login, server
+from overleaf_connect.errors import AuthenticationError, LoginError
+
+LOGIN_PAGE = "https://www.overleaf.com/login?"
+DASHBOARD = "https://www.overleaf.com/project"
+
+
+class _FakeBrowser:
+    """Shows each list of page URLs in turn, then stays on the last one."""
+
+    def __init__(self, *pages: list[str], cookie: str | None = "signed-in") -> None:
+        self.pages = list(pages)
+        self.cookie = cookie
+        self.closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.closed = True
+
+    def page_urls(self) -> list[str]:
+        return self.pages.pop(0) if len(self.pages) > 1 else self.pages[0]
+
+    def session_cookie(self) -> str | None:
+        return self.cookie
+
+
+class _FakeClient:
+    error: Exception | None = None
+
+    def __init__(self, cookies: dict[str, str]) -> None:
+        self.session = type("Session", (), {"cookies": []})()
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        if self.error:
+            raise self.error
+        return [{"id": "a"}, {"id": "b"}]
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(login, "_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(auth, "dotenv_raw", lambda: "")
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
+    monkeypatch.setattr(server, "_login_thread", None)
+    monkeypatch.setattr(server, "_login_error", None)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (DASHBOARD, True),
+        (DASHBOARD + "/64b7a81751e4d5f6a88f3980", True),
+        (LOGIN_PAGE, False),
+        ("https://www.overleaf.com/projects-info", False),
+        ("https://accounts.example.com/project", False),
+        ("about:blank", False),
+    ],
+)
+def test_is_dashboard(url: str, expected: bool) -> None:
+    assert login._is_dashboard(url) is expected
+
+
+def test_waits_past_the_signed_out_cookie() -> None:
+    browser = _FakeBrowser(["about:blank"], [LOGIN_PAGE], [LOGIN_PAGE, DASHBOARD])
+
+    assert login._wait_for_session(browser, timeout=5) == "signed-in"
+    assert browser.pages == [[LOGIN_PAGE, DASHBOARD]]
+
+
+def test_closing_the_window_ends_the_wait() -> None:
+    with pytest.raises(LoginError, match="closed"):
+        login._wait_for_session(_FakeBrowser([LOGIN_PAGE], []), timeout=5)
+
+
+def test_wait_times_out() -> None:
+    with pytest.raises(LoginError, match="not finished"):
+        login._wait_for_session(_FakeBrowser([LOGIN_PAGE]), timeout=0.01)
+
+
+def test_no_browser_points_to_the_manual_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("_MAC_BROWSERS", "_WINDOWS_BROWSERS", "_LINUX_BROWSERS"):
+        monkeypatch.setattr(login, name, ())
+
+    with pytest.raises(LoginError, match="OVERLEAF_SESSION"):
+        login.find_browser()
+
+
+def _use_fakes(monkeypatch: pytest.MonkeyPatch, browser: _FakeBrowser) -> None:
+    monkeypatch.setattr(login, "find_browser", lambda: Path("browser"))
+    monkeypatch.setattr(login, "_Browser", lambda *_: browser)
+    monkeypatch.setattr(login, "OverleafClient", _FakeClient)
+
+
+def test_login_replaces_an_expired_session_and_outranks_the_old_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth.save_session_file({"overleaf_session2": "expired"}, seed="old-paste")
+    browser = _FakeBrowser([DASHBOARD])
+    _use_fakes(monkeypatch, browser)
+
+    assert login.login()["project_count"] == 2
+    assert browser.closed
+
+    # The server still has the old paste in its config; the sign-in must win.
+    monkeypatch.setenv("OVERLEAF_SESSION", "old-paste")
+    assert auth.load_cookies() == {"overleaf_session2": "signed-in"}
+
+
+def test_login_keeps_the_saved_session_if_the_new_one_does_not_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth.save_session_file({"overleaf_session2": "previous"})
+    _use_fakes(monkeypatch, _FakeBrowser([DASHBOARD]))
+    monkeypatch.setattr(_FakeClient, "error", AuthenticationError("nope"))
+
+    with pytest.raises(AuthenticationError):
+        login.login()
+    assert auth.load_cookies() == {"overleaf_session2": "previous"}
+
+
+def test_login_tool_returns_while_sign_in_is_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = Event()
+    calls: list[int] = []
+
+    def fake_login() -> None:
+        calls.append(1)
+        release.wait(5)
+        raise LoginError("window closed")
+
+    monkeypatch.setattr(server, "find_browser", lambda: Path("browser"))
+    monkeypatch.setattr(server, "browser_login", fake_login)
+
+    assert server.login()["ok"] is True
+    assert server.login()["ok"] is True  # does not open a second window
+    pending = server.status()
+    release.set()
+    server._login_thread.join(5)
+    failed = server.status()
+
+    assert calls == [1]
+    assert pending["ok"] is False
+    assert "Waiting" in pending["login"]
+    assert "window closed" in failed["login"]
+
+
+def test_login_tool_reports_a_missing_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing() -> Path:
+        raise LoginError("none found")
+
+    monkeypatch.setattr(server, "find_browser", missing)
+
+    assert server.login()["error_type"] == "LoginError"
+
+
+@pytest.mark.parametrize(("error", "code"), [(None, 0), (LoginError("closed"), 1)])
+def test_login_command_exit_code(
+    monkeypatch: pytest.MonkeyPatch, error: Exception | None, code: int
+) -> None:
+    def fake_login() -> dict[str, Any]:
+        if error:
+            raise error
+        return {"project_count": 2, "session_file": "session.json"}
+
+    monkeypatch.setattr(server, "browser_login", fake_login)
+    monkeypatch.setattr(sys, "argv", ["overleaf-connect", "login"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        server.main()
+    assert exit_info.value.code == code
+
+
+def test_no_arguments_still_runs_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[bool] = []
+    monkeypatch.setattr(server.mcp, "run", lambda: ran.append(True))
+    monkeypatch.setattr(sys, "argv", ["overleaf-connect"])
+
+    server.main()
+
+    assert ran == [True]
