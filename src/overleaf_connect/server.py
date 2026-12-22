@@ -12,10 +12,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .auth import SESSION_COOKIE, load_cookies, load_session_file, spend_configured_seed
+from .auth import configured_raw_session, load_cookies
 from .client import OverleafClient
-from .errors import AuthenticationError, OverleafError
-from .login import LOGIN_TIMEOUT_S, find_browser, is_signed_in
+from .errors import AuthenticationError, LoginError, OverleafError
+from .login import LOGIN_TIMEOUT_S, find_browser
 from .login import login as browser_login
 
 logger = logging.getLogger("overleaf_connect")
@@ -40,26 +40,10 @@ _login_error: str | None = None
 _login_lock = Lock()
 
 
-def _resolve_cookies() -> dict[str, str]:
-    """The cookies to use, trying a new OVERLEAF_SESSION before it replaces a saved session.
-
-    A value that was never used can still be old, e.g. one that had already expired
-    when the user gave up on it and signed in with a browser instead.
-    """
-    cookies = load_cookies()
-    saved, _ = load_session_file()
-    if not saved or cookies == saved:
-        return cookies
-    if not is_signed_in(cookies[SESSION_COOKIE]):
-        logger.warning("Overleaf rejected OVERLEAF_SESSION; using the saved session instead.")
-        spend_configured_seed()
-    return load_cookies()
-
-
 def _get_client() -> OverleafClient:
     global _client, _client_source_cookies
     with _client_lock:
-        cookies = _resolve_cookies()
+        cookies = load_cookies()
         if _client is None:
             _client = OverleafClient(cookies)
         elif cookies != _client_source_cookies:
@@ -124,6 +108,11 @@ def login() -> dict[str, Any]:
     ask the user to sign in in that window, then call status once they say they are done.
     """
     global _login_thread, _login_error
+    if configured_raw_session():
+        raise LoginError(
+            "OVERLEAF_SESSION is set and is used instead of a browser sign-in. Remove it "
+            "from the MCP config (or `.env`) and restart the server, then sign in."
+        )
     # Clients give up on a tool call long before a person finishes signing in.
     with _login_lock:
         if _login_thread is None or not _login_thread.is_alive():
@@ -338,6 +327,12 @@ def _login_command() -> int:
         print("Sign-in cancelled.", file=sys.stderr)
         return 130
     print(f"Signed in ({result['project_count']} projects). Saved to {result['session_file']}")
+    if configured_raw_session():
+        print(
+            "Note: OVERLEAF_SESSION is set here and is used instead of this sign-in. "
+            "Remove it from your environment or `.env` to use the sign-in.",
+            file=sys.stderr,
+        )
     return 0
 
 

@@ -54,10 +54,10 @@ cookies, and deletes it afterwards. Only the Overleaf session cookie is kept, in
 - Windows: `%LOCALAPPDATA%\overleaf-connect\session.json`
 - macOS / Linux: `~/.overleaf-connect/session.json`
 
-The server refreshes that session whenever it talks to Overleaf, so you only need to
-sign in again if it expires from not being used. Run `login` again, or ask your agent
-to: it has a `login` tool that opens the same window. A running server picks up the
-new session without a restart.
+Overleaf extends the session each time the server uses it, so you only need to sign in
+again after about five days without use. Run `login` again, or ask your agent to: it
+has a `login` tool that opens the same window. A running server picks up the new
+session without a restart.
 
 ### Setting the cookie by hand
 
@@ -69,14 +69,15 @@ new session without a restart.
 claude mcp add overleaf -e OVERLEAF_SESSION="s%3A..." -- uvx overleaf-connect
 ```
 
-`OVERLEAF_SESSION` is only a starting point: the server adopts it once and then keeps
-its own refreshed copy in `session.json`. Change it only if the session has expired.
+While `OVERLEAF_SESSION` is set, the server always uses it and ignores `login`. It is
+the same session as in that browser, so signing out there ends it for the server too.
+To switch to `login`, remove the variable and restart the server.
 
 ### Optional environment variables
 
 ```text
-OVERLEAF_SESSION=...       # session cookie, if you don't use `login`
-OVERLEAF_SESSION_FILE=...  # where the rotating session cookie is cached
+OVERLEAF_SESSION=...       # session cookie, used instead of `login`
+OVERLEAF_SESSION_FILE=...  # where `login` saves the session
 OVERLEAF_CACHE_DIR=...     # compiled-PDF cache
 OVERLEAF_OUTPUT_DIR=...    # allowed download_pdf destination root
                           # (default: ~/Downloads/overleaf-connect, or

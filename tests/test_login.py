@@ -147,19 +147,39 @@ def _use_fakes(monkeypatch: pytest.MonkeyPatch, browser: _FakeBrowser) -> None:
     monkeypatch.setattr(login, "_Browser", lambda *_: browser)
 
 
-def test_login_replaces_an_expired_session_and_outranks_the_old_seed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    auth.save_session_file({"overleaf_session2": "expired"}, spent_seeds=[auth.seed_id("old-paste")])
+def test_login_replaces_an_expired_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    auth.save_session_file({"overleaf_session2": "expired"})
     browser = _FakeBrowser([DASHBOARD])
     _use_fakes(monkeypatch, browser)
 
     assert login.login()["project_count"] == 2
     assert browser.closed
-
-    # The server still has the old paste in its config; the sign-in must win.
-    monkeypatch.setenv("OVERLEAF_SESSION", "old-paste")
     assert auth.load_cookies() == {"overleaf_session2": "signed-in"}
+
+
+def test_login_tool_refuses_while_the_env_session_would_be_used_instead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OVERLEAF_SESSION", "pasted")
+    monkeypatch.setattr(server, "browser_login", lambda: pytest.fail("opened a browser"))
+
+    result = server.login()
+
+    assert result["ok"] is False
+    assert "Remove it" in result["error"]
+
+
+def test_login_command_warns_that_the_env_session_is_used_instead(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = {"project_count": 2, "session_file": "session.json"}
+    monkeypatch.setattr(server, "browser_login", lambda: result)
+
+    assert server._login_command() == 0
+    assert "Note:" not in capsys.readouterr().err
+    monkeypatch.setenv("OVERLEAF_SESSION", "pasted")
+    assert server._login_command() == 0
+    assert "Note:" in capsys.readouterr().err
 
 
 def test_login_keeps_the_saved_session_if_the_new_one_does_not_work(

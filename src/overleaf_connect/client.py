@@ -17,7 +17,10 @@ from urllib3.util.retry import Retry
 
 from .auth import (
     SESSION_COOKIE,
+    SESSION_ENV,
+    configured_raw_session,
     cookies_from_jar,
+    expired_message,
     load_cookies,
     persist_session,
     session_file,
@@ -154,8 +157,8 @@ class OverleafClient:
     def adopt_cookies(self, cookies: dict[str, str]) -> None:
         """Switch to a different session cookie, keeping what the caller has read.
 
-        A no-op when `cookies` is just this client's own rolled value coming back
-        from the session file.
+        A no-op when `cookies` is just this client's own value coming back from the
+        session file.
         """
         if cookies == cookies_from_jar(self.session):
             return
@@ -175,11 +178,7 @@ class OverleafClient:
 
     def _raise_if_logged_out(self, response: requests.Response) -> None:
         if response.status_code == 401 or "/login" in response.url:
-            raise AuthenticationError(
-                "Overleaf session is missing or expired. Use the login tool or run "
-                "`uvx overleaf-connect login` to sign in again, or set OVERLEAF_SESSION "
-                "to a fresh cookie."
-            )
+            raise AuthenticationError(expired_message())
 
     def _send(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         try:
@@ -209,8 +208,7 @@ class OverleafClient:
         """
         if path == DASHBOARD_PATH:
             raise AuthenticationError(
-                "Overleaf refused to load the project dashboard (HTTP 403). The session "
-                "may be expired; use the login tool or run `uvx overleaf-connect login`."
+                f"Overleaf refused to load the project dashboard (HTTP 403). {expired_message()}"
             )
         self.fetch_dashboard()
         headers = kwargs.get("headers") or {}
@@ -254,7 +252,7 @@ class OverleafClient:
             "ok": True,
             "project_count": len(projects),
             "base_url": self.base_url,
-            "session_file": str(session_file()),
+            "session_source": SESSION_ENV if configured_raw_session() else str(session_file()),
         }
 
     def list_projects(

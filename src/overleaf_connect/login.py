@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 import requests
 import websocket
 
-from .auth import SESSION_COOKIE, persist_session
+from .auth import SESSION_COOKIE, cookies_from_jar, save_session_file
 from .client import DASHBOARD_PATH, DEFAULT_BASE_URL, OverleafClient
 from .errors import AuthenticationError, LoginError, OverleafError
 
@@ -209,7 +209,7 @@ def _is_dashboard(url: str) -> bool:
     )
 
 
-def is_signed_in(value: str) -> bool:
+def _is_signed_in(value: str) -> bool:
     """Whether Overleaf serves the dashboard for this session cookie."""
     client = OverleafClient({SESSION_COOKIE: value})
     try:
@@ -244,7 +244,7 @@ def _wait_for_session(browser: _Browser, timeout: float) -> str:
         if any(_is_dashboard(url) for url in urls):
             value = browser.session_cookie()
             if value:
-                if is_signed_in(value):
+                if _is_signed_in(value):
                     return value
                 pause = _RECHECK_INTERVAL_S
         time.sleep(pause)
@@ -258,7 +258,7 @@ def login(timeout: float = LOGIN_TIMEOUT_S) -> dict[str, Any]:
     client = OverleafClient({SESSION_COOKIE: value})
     try:
         projects = client.list_projects()
-        path = persist_session(client.session)
+        path = save_session_file(cookies_from_jar(client.session) or {SESSION_COOKIE: value})
     finally:
         client.close()
     return {"project_count": len(projects), "session_file": str(path)}
