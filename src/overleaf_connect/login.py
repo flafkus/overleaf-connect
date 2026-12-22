@@ -25,7 +25,7 @@ import websocket
 
 from .auth import SESSION_COOKIE, cookies_from_jar, save_session_file
 from .client import DASHBOARD_PATH, DEFAULT_BASE_URL, OverleafClient
-from .errors import LoginError
+from .errors import AuthenticationError, LoginError
 
 logger = logging.getLogger("overleaf_connect")
 
@@ -34,6 +34,7 @@ _START_TIMEOUT_S = 20.0
 _CALL_TIMEOUT_S = 10.0
 _EXIT_TIMEOUT_S = 5.0
 _POLL_INTERVAL_S = 0.5
+_RECHECK_INTERVAL_S = 2.0
 
 _MAC_BROWSERS = (
     "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -208,22 +209,43 @@ def _is_dashboard(url: str) -> bool:
     )
 
 
+def _is_signed_in(value: str) -> bool:
+    """Whether Overleaf serves the dashboard for this session cookie."""
+    client = OverleafClient({SESSION_COOKIE: value})
+    try:
+        client._request("GET", DASHBOARD_PATH)
+    except AuthenticationError:
+        return False
+    finally:
+        client.close()
+    return True
+
+
 def _wait_for_session(browser: _Browser, timeout: float) -> str:
     """Block until the user reaches the dashboard, then return the session cookie.
 
-    Overleaf gives signed-out visitors a session cookie too, so the cookie alone
-    does not show that sign-in is done. It sends them from the dashboard to /login.
+    Overleaf gives signed-out visitors a session cookie too, and the browser shows
+    the dashboard URL until the redirect to /login has loaded. Neither shows that
+    sign-in is done, so the cookie is tried before it is accepted.
     """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    start = time.monotonic()
+    had_window = False
+    while time.monotonic() < start + timeout:
+        pause = _POLL_INTERVAL_S
         urls = browser.page_urls()
-        if not urls:  # on macOS the browser keeps running without a window
+        if urls:
+            had_window = True
+        elif had_window:  # on macOS the browser keeps running without a window
             raise LoginError("The browser window was closed before sign-in finished.")
+        elif time.monotonic() >= start + _START_TIMEOUT_S:
+            raise LoginError("The browser started but did not open a window. Try again.")
         if any(_is_dashboard(url) for url in urls):
             value = browser.session_cookie()
             if value:
-                return value
-        time.sleep(_POLL_INTERVAL_S)
+                if _is_signed_in(value):
+                    return value
+                pause = _RECHECK_INTERVAL_S
+        time.sleep(pause)
     raise LoginError(f"Sign-in was not finished within {timeout / 60:.0f} minutes. Try again.")
 
 

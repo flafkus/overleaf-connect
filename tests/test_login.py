@@ -17,9 +17,9 @@ DASHBOARD = "https://www.overleaf.com/project"
 class _FakeBrowser:
     """Shows each list of page URLs in turn, then stays on the last one."""
 
-    def __init__(self, *pages: list[str], cookie: str | None = "signed-in") -> None:
+    def __init__(self, *pages: list[str], cookies: tuple[str, ...] = ("signed-in",)) -> None:
         self.pages = list(pages)
-        self.cookie = cookie
+        self.cookies = list(cookies)
         self.closed = False
 
     def __enter__(self) -> Self:
@@ -32,14 +32,19 @@ class _FakeBrowser:
         return self.pages.pop(0) if len(self.pages) > 1 else self.pages[0]
 
     def session_cookie(self) -> str | None:
-        return self.cookie
+        return self.cookies.pop(0) if len(self.cookies) > 1 else self.cookies[0]
 
 
 class _FakeClient:
     error: Exception | None = None
 
     def __init__(self, cookies: dict[str, str]) -> None:
+        self.cookies = cookies
         self.session = type("Session", (), {"cookies": []})()
+
+    def _request(self, method: str, path: str) -> None:
+        if self.cookies["overleaf_session2"] == "signed-out":
+            raise AuthenticationError("redirected to /login")
 
     def list_projects(self) -> list[dict[str, Any]]:
         if self.error:
@@ -53,6 +58,8 @@ class _FakeClient:
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(login, "_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(login, "_RECHECK_INTERVAL_S", 0)
+    monkeypatch.setattr(login, "OverleafClient", _FakeClient)
     monkeypatch.setattr(auth, "dotenv_raw", lambda: "")
     monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
@@ -75,11 +82,33 @@ def test_is_dashboard(url: str, expected: bool) -> None:
     assert login._is_dashboard(url) is expected
 
 
-def test_waits_past_the_signed_out_cookie() -> None:
+def test_waits_for_the_dashboard() -> None:
     browser = _FakeBrowser(["about:blank"], [LOGIN_PAGE], [LOGIN_PAGE, DASHBOARD])
 
     assert login._wait_for_session(browser, timeout=5) == "signed-in"
     assert browser.pages == [[LOGIN_PAGE, DASHBOARD]]
+
+
+def test_signed_out_cookie_is_refused_while_the_dashboard_redirects() -> None:
+    browser = _FakeBrowser(
+        [DASHBOARD], [LOGIN_PAGE], [DASHBOARD], cookies=("signed-out", "signed-in")
+    )
+
+    assert login._wait_for_session(browser, timeout=5) == "signed-in"
+    assert browser.pages == [[DASHBOARD]]
+
+
+def test_waits_for_the_first_window_to_open() -> None:
+    browser = _FakeBrowser([], [], [DASHBOARD])
+
+    assert login._wait_for_session(browser, timeout=5) == "signed-in"
+
+
+def test_a_window_that_never_opens_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(login, "_START_TIMEOUT_S", 0)
+
+    with pytest.raises(LoginError, match="did not open a window"):
+        login._wait_for_session(_FakeBrowser([]), timeout=5)
 
 
 def test_closing_the_window_ends_the_wait() -> None:
@@ -103,7 +132,6 @@ def test_no_browser_points_to_the_manual_cookie(monkeypatch: pytest.MonkeyPatch)
 def _use_fakes(monkeypatch: pytest.MonkeyPatch, browser: _FakeBrowser) -> None:
     monkeypatch.setattr(login, "find_browser", lambda: Path("browser"))
     monkeypatch.setattr(login, "_Browser", lambda *_: browser)
-    monkeypatch.setattr(login, "OverleafClient", _FakeClient)
 
 
 def test_login_replaces_an_expired_session_and_outranks_the_old_seed(
