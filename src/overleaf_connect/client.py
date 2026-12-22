@@ -127,7 +127,7 @@ class OverleafClient:
         self.session = requests.Session()
         self.session.headers.update(
             {
-                "User-Agent": "overleaf-connect/0.1",
+                "User-Agent": "overleaf-connect/0.2",
                 "X-Requested-With": "XMLHttpRequest",
             }
         )
