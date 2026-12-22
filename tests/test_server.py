@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from overleaf_connect import server
+from overleaf_connect.client import ReadState
 
 
 class _CompileClient:
@@ -71,16 +72,19 @@ def test_list_projects_returns_projects_with_owner_email(monkeypatch: pytest.Mon
     assert result["projects"][0]["owner_email"] == "owner@example.com"
 
 
-def test_get_client_reloads_changed_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_client_adopts_changed_credentials_and_keeps_read_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     credentials = {"overleaf_session2": "first"}
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "load_cookies", lambda: credentials.copy())
 
     first = server._get_client()
+    first._read_hashes[("project", "main.tex")] = ReadState("digest", False)
+    first._csrf = "token for the first session"
     credentials["overleaf_session2"] = "second"
     second = server._get_client()
 
-    assert second is not first
+    assert second._read_hashes == {("project", "main.tex"): ReadState("digest", False)}
+    assert second._csrf is None
     assert second.session.cookies.get("overleaf_session2") == "second"
     second.close()
 
@@ -106,6 +110,24 @@ def test_get_client_keeps_rolled_session_when_source_is_unchanged(
     second = server._get_client()
 
     assert second is first
+    second.close()
+
+
+def test_get_client_keeps_state_when_its_own_rolled_cookie_comes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored = {"overleaf_session2": "seed"}
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "load_cookies", lambda: stored.copy())
+
+    first = server._get_client()
+    first._csrf = "token"
+    first.session.cookies.set("overleaf_session2", "rolled", domain="www.overleaf.com", path="/")
+    stored["overleaf_session2"] = "rolled"
+    second = server._get_client()
+
+    assert second is first
+    assert second._csrf == "token"
     second.close()
 
 

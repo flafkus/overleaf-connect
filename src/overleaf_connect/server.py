@@ -34,14 +34,15 @@ _client_lock = Lock()
 
 def _get_client() -> OverleafClient:
     global _client, _client_source_cookies
-    cookies = load_cookies()
     with _client_lock:
-        if _client is not None and cookies != _client_source_cookies:
-            _client.close()
-            _client = None
+        cookies = load_cookies()
         if _client is None:
             _client = OverleafClient(cookies)
-            _client_source_cookies = cookies.copy()
+        elif cookies != _client_source_cookies:
+            # Keep the client: it holds the read guards and write locks, and other
+            # threads may be using it.
+            _client.adopt_cookies(cookies)
+        _client_source_cookies = cookies.copy()
         return _client
 
 
@@ -158,13 +159,13 @@ def write_file(
     content: Annotated[str, Field(description="Full new file contents (whole-file replace)")],
     force: Annotated[
         bool,
-        Field(description="Overwrite even if the file changed since the last read"),
+        Field(description="Overwrite even if the file is unread or changed since the last read"),
     ] = False,
 ) -> dict[str, Any]:
     """Create or replace a text file. Missing folders are created.
 
-    Refuses to overwrite a file that changed since the last read_file, or that was
-    only read in part, unless force=True.
+    Refuses to overwrite an existing file that was not read in full with read_file,
+    or that changed since then, unless force=True.
     """
     return {"ok": True, **_get_client().write_file(project, path, content, force=force)}
 
@@ -250,7 +251,9 @@ def compile_project(
 ) -> dict[str, Any]:
     """Compile the project on Overleaf and save output.pdf locally.
 
-    Returns status, local pdf_path on success, and parsed LaTeX errors.
+    Returns status, local pdf_path on success, and parsed LaTeX errors and warnings
+    (including undefined citations and references). A PDF can be produced despite
+    errors, so check errors even when ok is true.
     """
     data = _get_client().compile(project)
     return {"ok": data.get("status") == "success", **data}

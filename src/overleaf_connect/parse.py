@@ -9,12 +9,22 @@ from bs4 import BeautifulSoup
 from .errors import AuthenticationError, EditError, OverleafError
 
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{24}$")
-_LINE_ERROR_RE = re.compile(r"^l\.(\d+)", re.MULTILINE)
-_FILE_LINE_RE = re.compile(
-    r"^(?P<file>\S+?):(?P<line>\d+):\s+(?P<message>.+)$",
-    re.MULTILINE,
+_LINE_ERROR_RE = re.compile(r"^l\.(\d+)")
+_FILE_LINE_RE = re.compile(r"^(?P<file>\S+?\.[A-Za-z]\w*):(?P<line>\d+):\s+(?P<message>.+)$")
+_WARNING_RE = re.compile(
+    r"^(?:LaTeX|(?:Package|Class) (?P<source>\S+)) Warning:\s*(?P<message>.*)$"
 )
-_BANG_ERROR_RE = re.compile(r"^!\s+(?P<message>.+)$", re.MULTILINE)
+_INPUT_LINE_RE = re.compile(r"on input line (\d+)")
+_BOX_RE = re.compile(r"^(?:Over|Under)full \\[hv]box")
+# "(" opens a file when a path follows. Only quoted or rooted paths may hold spaces.
+_PAREN_RE = re.compile(
+    r"""\((?:"(?P<quoted>[^"]+)"
+        |(?P<rooted>\.{0,2}/[^()]*?\.[A-Za-z]\w*)(?=[\s()\[\]{}<>]|$)
+        |(?P<bare>[^\s()"]+\.[A-Za-z]\w*)(?=[\s()\[\]{}<>]|$)
+        )?|\)""",
+    re.VERBOSE,
+)
+_LOG_WRAP = 79  # TeX hard-wraps log lines at this many bytes
 
 
 def looks_like_project_id(value: str) -> bool:
@@ -74,40 +84,102 @@ def extract_projects(html: str) -> list[dict[str, Any]]:
     return projects
 
 
-def parse_latex_errors(log: str, limit: int = 20) -> list[dict[str, str | int | None]]:
-    """Pull a short list of errors out of a TeX log."""
-    errors: list[dict[str, str | int | None]] = []
+def _unwrap_log(log: str) -> list[str]:
+    """Split a TeX log into lines, rejoining those TeX wrapped at 79 bytes."""
+    lines: list[str] = []
+    joining = False
+    for line in log.splitlines():
+        if joining and line and not line.startswith("!"):
+            lines[-1] += line
+        else:
+            lines.append(line)
+        joining = _LOG_WRAP in (len(line), len(line.encode("utf-8")))
+    return lines
 
-    for match in _FILE_LINE_RE.finditer(log):
-        errors.append(
-            {
-                "file": match.group("file"),
-                "line": int(match.group("line")),
-                "message": match.group("message").strip(),
-            }
-        )
-        if len(errors) >= limit:
-            return errors
 
-    if errors:
-        return errors[:limit]
+def _project_path(path: str) -> str:
+    """A log path as read_file expects it: relative to the project root."""
+    return path.removeprefix("/compile/").removeprefix("./")
 
-    bangs = list(_BANG_ERROR_RE.finditer(log))
-    lines = list(_LINE_ERROR_RE.finditer(log))
-    for index, bang in enumerate(bangs):
-        line_no = None
-        if index < len(lines):
-            line_no = int(lines[index].group(1))
-        errors.append(
-            {
-                "file": None,
-                "line": line_no,
-                "message": bang.group("message").strip(),
-            }
-        )
-        if len(errors) >= limit:
+
+def _track_files(line: str, stack: list[str | None]) -> None:
+    """Update the stack of open files from the parentheses in one log line."""
+    for match in _PAREN_RE.finditer(line):
+        if match.group() == ")":
+            if stack:
+                stack.pop()
+            continue
+        path = match["quoted"] or match["rooted"] or match["bare"]
+        stack.append(_project_path(path) if path else None)
+
+
+def _error_line(lines: list[str], start: int) -> tuple[int | None, int]:
+    """The `l.<n>` line number of the error before `start`, and where to resume.
+
+    Stops at the next error, so one without a line number cannot take another's.
+    """
+    for index in range(start, len(lines)):
+        if lines[index].startswith("!") or _FILE_LINE_RE.match(lines[index]):
             break
-    return errors
+        match = _LINE_ERROR_RE.match(lines[index])
+        if match:
+            # The next line is the rest of the source line, not log structure.
+            return int(match.group(1)), index + 2
+    return None, start
+
+
+def parse_latex_log(
+    log: str, limit: int = 20
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pull short lists of errors and warnings out of a TeX log.
+
+    TeX names the current file only by nesting parentheses, so `file` is a best
+    effort. Undefined citations and references are listed before other warnings.
+    """
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    stack: list[str | None] = []
+    lines = _unwrap_log(log)
+
+    def add(rows: list[dict[str, Any]], file: str | None, line: int | None, message: str) -> None:
+        row = {"file": file, "line": line, "message": message.strip()}
+        if row not in rows:
+            rows.append(row)
+
+    def current_file() -> str | None:
+        return next((path for path in reversed(stack) if path), None)
+
+    index = 0
+    while index < len(lines):
+        text = lines[index]
+        index += 1
+        if match := _FILE_LINE_RE.match(text):
+            add(errors, _project_path(match["file"]), int(match["line"]), match["message"])
+            _, index = _error_line(lines, index)
+        elif text.startswith("! "):
+            line_no, index = _error_line(lines, index)
+            message = text[2:].strip()
+            # A missing file stops TeX: only the "Emergency stop" that follows has a line.
+            if message.startswith("Emergency stop") and errors and errors[-1]["line"] is None:
+                errors[-1]["line"] = line_no
+            add(errors, current_file(), line_no, message)
+        elif match := _WARNING_RE.match(text):
+            message = match["message"]
+            prefix = f"({match['source']})"
+            while match["source"] and index < len(lines) and lines[index].startswith(prefix):
+                message += " " + lines[index].removeprefix(prefix).strip()
+                index += 1
+            at = _INPUT_LINE_RE.search(message)
+            add(warnings, current_file(), int(at.group(1)) if at else None, message)
+        elif _BOX_RE.match(text):
+            # Typeset text follows, up to a blank line; its parentheses are not files.
+            while index < len(lines) and lines[index].strip():
+                index += 1
+        else:
+            _track_files(text, stack)
+
+    warnings.sort(key=lambda row: "undefined" not in row["message"])
+    return errors[:limit], warnings[:limit]
 
 
 def flatten_folder(folder: dict[str, Any], prefix: str = "") -> list[dict[str, Any]]:
