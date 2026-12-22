@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from overleaf_connect import server
+from overleaf_connect import auth, server
 from overleaf_connect.client import ReadState
+from overleaf_connect.errors import OverleafError
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the developer's own session out of these tests."""
+    monkeypatch.setattr(auth, "dotenv_raw", lambda: "")
+    monkeypatch.delenv("OVERLEAF_SESSION", raising=False)
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
 
 
 class _CompileClient:
@@ -129,6 +139,41 @@ def test_get_client_keeps_state_when_its_own_rolled_cookie_comes_back(
     assert second is first
     assert second._csrf == "token"
     second.close()
+
+
+@pytest.mark.parametrize(("accepted", "expected"), [(True, "new-paste"), (False, "saved")])
+def test_new_seed_is_tried_before_it_replaces_the_saved_session(
+    monkeypatch: pytest.MonkeyPatch, accepted: bool, expected: str
+) -> None:
+    auth.save_session_file({"overleaf_session2": "saved"})
+    monkeypatch.setenv("OVERLEAF_SESSION", "new-paste")
+    tried: list[str] = []
+
+    def fake_check(value: str) -> bool:
+        tried.append(value)
+        if accepted:  # as the real request does
+            auth.save_session_file({"overleaf_session2": value}, spent_seeds=[auth.seed_id(value)])
+        return accepted
+
+    monkeypatch.setattr(server, "is_signed_in", fake_check)
+
+    for _ in range(2):  # the answer is remembered
+        assert server._resolve_cookies() == {"overleaf_session2": expected}
+    assert tried == ["new-paste"]
+
+
+def test_a_failed_check_does_not_use_up_the_new_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    auth.save_session_file({"overleaf_session2": "saved"})
+    monkeypatch.setenv("OVERLEAF_SESSION", "new-paste")
+
+    def offline(value: str) -> bool:
+        raise OverleafError("no network")
+
+    monkeypatch.setattr(server, "is_signed_in", offline)
+
+    with pytest.raises(OverleafError):
+        server._resolve_cookies()
+    assert auth.load_session_file() == ({"overleaf_session2": "saved"}, [])
 
 
 def test_registered_tools_have_external_and_destructive_annotations() -> None:

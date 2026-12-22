@@ -35,16 +35,29 @@ class _FakeBrowser:
         return self.cookies.pop(0) if len(self.cookies) > 1 else self.cookies[0]
 
 
+class _Cookie:
+    name = "overleaf_session2"
+    expires = None
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class _Ok:
+    ok = True
+
+
 class _FakeClient:
     error: Exception | None = None
 
     def __init__(self, cookies: dict[str, str]) -> None:
         self.cookies = cookies
-        self.session = type("Session", (), {"cookies": []})()
+        self.session = type("Session", (), {"cookies": [_Cookie(cookies["overleaf_session2"])]})()
 
-    def _request(self, method: str, path: str) -> None:
+    def _request(self, method: str, path: str) -> _Ok:
         if self.cookies["overleaf_session2"] == "signed-out":
             raise AuthenticationError("redirected to /login")
+        return _Ok()
 
     def list_projects(self) -> list[dict[str, Any]]:
         if self.error:
@@ -137,7 +150,7 @@ def _use_fakes(monkeypatch: pytest.MonkeyPatch, browser: _FakeBrowser) -> None:
 def test_login_replaces_an_expired_session_and_outranks_the_old_seed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    auth.save_session_file({"overleaf_session2": "expired"}, seed="old-paste")
+    auth.save_session_file({"overleaf_session2": "expired"}, spent_seeds=[auth.seed_id("old-paste")])
     browser = _FakeBrowser([DASHBOARD])
     _use_fakes(monkeypatch, browser)
 

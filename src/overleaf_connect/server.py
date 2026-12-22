@@ -12,10 +12,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .auth import load_cookies
+from .auth import SESSION_COOKIE, load_cookies, load_session_file, spend_configured_seed
 from .client import OverleafClient
 from .errors import AuthenticationError, OverleafError
-from .login import LOGIN_TIMEOUT_S, find_browser
+from .login import LOGIN_TIMEOUT_S, find_browser, is_signed_in
 from .login import login as browser_login
 
 logger = logging.getLogger("overleaf_connect")
@@ -40,10 +40,26 @@ _login_error: str | None = None
 _login_lock = Lock()
 
 
+def _resolve_cookies() -> dict[str, str]:
+    """The cookies to use, trying a new OVERLEAF_SESSION before it replaces a saved session.
+
+    A value that was never used can still be old, e.g. one that had already expired
+    when the user gave up on it and signed in with a browser instead.
+    """
+    cookies = load_cookies()
+    saved, _ = load_session_file()
+    if not saved or cookies == saved:
+        return cookies
+    if not is_signed_in(cookies[SESSION_COOKIE]):
+        logger.warning("Overleaf rejected OVERLEAF_SESSION; using the saved session instead.")
+        spend_configured_seed()
+    return load_cookies()
+
+
 def _get_client() -> OverleafClient:
     global _client, _client_source_cookies
     with _client_lock:
-        cookies = load_cookies()
+        cookies = _resolve_cookies()
         if _client is None:
             _client = OverleafClient(cookies)
         elif cookies != _client_source_cookies:

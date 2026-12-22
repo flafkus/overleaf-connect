@@ -8,6 +8,7 @@ from overleaf_connect.auth import (
     parse_cookie_header,
     persist_session,
     save_session_file,
+    seed_id,
 )
 from overleaf_connect.errors import AuthenticationError
 from overleaf_connect.parse import looks_like_project_id
@@ -77,7 +78,7 @@ def test_spent_seed_yields_to_rotated_session_file(
 ) -> None:
     session_path = tmp_path / "session.json"
     save_session_file(
-        {"overleaf_session2": "rotated"}, path=session_path, seed="seed-cookie"
+        {"overleaf_session2": "rotated"}, path=session_path, spent_seeds=[seed_id("seed-cookie")]
     )
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
     monkeypatch.setenv("OVERLEAF_SESSION", "seed-cookie")
@@ -90,7 +91,7 @@ def test_changed_seed_overrides_session_file(
 ) -> None:
     session_path = tmp_path / "session.json"
     save_session_file(
-        {"overleaf_session2": "rotated"}, path=session_path, seed="old-seed"
+        {"overleaf_session2": "rotated"}, path=session_path, spent_seeds=[seed_id("old-seed")]
     )
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
     monkeypatch.setenv("OVERLEAF_SESSION", "new-seed")
@@ -98,17 +99,31 @@ def test_changed_seed_overrides_session_file(
     assert auth.load_cookies()["overleaf_session2"] == "new-seed"
 
 
-def test_unseeded_env_yields_to_existing_session_file(
+def test_seed_recorded_by_an_older_version_stays_spent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     session_path = tmp_path / "session.json"
-    save_session_file({"overleaf_session2": "rotated"}, path=session_path)
+    session_path.write_text('{"overleaf_session2": "rotated", "seed": "config-value"}')
     monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(session_path))
     monkeypatch.setenv("OVERLEAF_SESSION", "config-value")
 
-    # No seed recorded yet: the rotating cookie is assumed fresher than a value
-    # left sitting in the client config. Delete session.json to force it.
     assert auth.load_cookies()["overleaf_session2"] == "rotated"
+
+
+@pytest.mark.parametrize("other_seed", ["", "other-paste"])
+def test_another_server_does_not_revive_a_spent_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, other_seed: str
+) -> None:
+    monkeypatch.setenv("OVERLEAF_SESSION_FILE", str(tmp_path / "session.json"))
+    monkeypatch.setenv("OVERLEAF_SESSION", "old-paste")
+    persist_session(_FakeJar([_FakeCookie("overleaf_session2", "rolled-1")]))
+
+    # A second server shares the session file but is configured differently.
+    monkeypatch.setenv("OVERLEAF_SESSION", other_seed)
+    persist_session(_FakeJar([_FakeCookie("overleaf_session2", "rolled-2")]))
+
+    monkeypatch.setenv("OVERLEAF_SESSION", "old-paste")
+    assert auth.load_cookies()["overleaf_session2"] == "rolled-2"
 
 
 def test_persist_session_writes_rolled_cookie_and_seed(
@@ -128,9 +143,10 @@ def test_persist_session_writes_rolled_cookie_and_seed(
         )
     )
 
-    cookies, seed = load_session_file(session_path)
+    cookies, spent = load_session_file(session_path)
     assert cookies == {"overleaf_session2": "rolled"}
-    assert seed == "seed-cookie"
+    assert spent == [seed_id("seed-cookie")]
+    assert "seed-cookie" not in session_path.read_text()
 
 
 def test_seed_roundtrip_then_new_paste(
